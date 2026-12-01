@@ -154,9 +154,6 @@ class EnergyXL(torch.nn.Module):
                 molecule.parameters["p_orb_exp_tail"],
                 molecule.parameters["d_orb_exp_tail"],
                 molecule.Z,
-                molecule.nmol * molecule.molsize * molecule.molsize,
-                molecule.maskd,
-                P,
                 molecule.parameters["F0SD"],
                 molecule.parameters["G2SD"],
             )

@@ -5,7 +5,7 @@ import torch
 from seqm.utils.torch_compile import optional_compile_function
 
 from .RotationMatrixD import GenerateRotationMatrix, Rotate2Center2Electron
-from .cal_par import AIJL, POIJ, sp_additive_terms
+from .cal_par import AIJL, POIJ, clamped_hpp, sp_additive_terms
 from .two_elec_two_center_int_local_frame import two_elec_two_center_int_local_frame as TETCILF
 from .two_elec_two_center_int_local_frame_d_orbitals import two_elec_two_center_int_local_frame_d_orbitals as TETCILFDO
 from .constants import ev, has_d_shell
@@ -123,9 +123,7 @@ def two_elec_two_center_int(const,idxi, idxj, ni, nj, xij, rij, Z,
     """
     two electron two center integrals in molecule frame
     """
-    
-    dtype = xij.dtype
-    device = xij.device
+
     #two electron two center integrals
     # ni, nj, xij, rij for each pair
     # Z, zetas, zetap, gss, gpp, gp2, hsp for each atom
@@ -137,7 +135,7 @@ def two_elec_two_center_int(const,idxi, idxj, ni, nj, xij, rij, Z,
     tore = const.tore
     qn = const.qn
     qnd = const.qnD_int
-    hppd = 0.5 * (gpp - gp2)
+    hppd = clamped_hpp(gpp, gp2)
     qn0=qn[Z]
     #Z==0 is for padding zero
     isX = Z>2   # Heavy atom

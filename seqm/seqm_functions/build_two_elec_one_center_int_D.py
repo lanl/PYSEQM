@@ -3,7 +3,7 @@ import math
 import torch
 
 from .cal_par import *
-from .constants import Constants
+from .constants import Constants, has_d_shell
 
 # import scipy.special
 from .two_elec_two_center_int import GetSlaterCondonParameter
@@ -12,13 +12,21 @@ from .two_elec_two_center_int import GetSlaterCondonParameter
 
 
 
-def calc_integral(zetas, zetap, zetad, Z, size, maskd, P0, F0SD, G2SD):
+def calc_integral(zetas, zetap, zetad, Z, F0SD, G2SD, open_shell=False):
+        """
+        One-center d integrals as the 243 coefficients of the d-block Fock contraction, one row per atom that has a
+        d shell (in atom order).
+
+        Closed shell: W (n_d, 243), with the exchange folded in (-1/2 K at P_alpha = P_total / 2).
+        Open shell: (2, n_d, 243), the Coulomb and the exchange coefficients apart:
+        F_sigma += W[0] . P_total - 1/2 W[1] . P_sigma, which at P_sigma = P_total / 2 is the closed-shell W.
+        """
         const = Constants()
         
         #### populations elements with d-oribitals
         isY = (zetad != 0)
         j = 0
-        device = P0.device
+        device = zetas.device
 
         ####
         psindex = Z.clone()
@@ -129,7 +137,8 @@ def calc_integral(zetas, zetap, zetad, Z, size, maskd, P0, F0SD, G2SD):
 
         
         
-        W = torch.zeros(size,243, device = device)
+        integral = integral[has_d_shell(Z)]
+        W = torch.zeros((2,) * open_shell + (integral.shape[0], 243), device = device)
         IntRf1 = [ \
         19,19,19,19,19, 3, 3, 8, 3, 3,33,33, 8,27,25,35,33,15, 8, 3, \
          3,34, 3,27,15,33,35, 8,28,25,33,33, 3, 2, 3, 3,34,24,35, 3, \
@@ -182,20 +191,14 @@ def calc_integral(zetas, zetap, zetad, Z, size, maskd, P0, F0SD, G2SD):
         while (j < 243):
             i1 = IntRf1[j]
             i2 = IntRf2[j]
-            W[maskd,j] = integral[...,IntRep[j]-1]
-#            if(j == 203):
-#                print(W[maskd,j],i1,i2,IntRep[j]-1)
-            if(i1>0):
-                    W[maskd,j] = W[maskd,j]-0.25*integral[...,i1-1]
-#                    if(j == 203):
-#                        print(W[maskd,j],i1)
-            if(i2>0):
-                    W[maskd,j] = W[maskd,j]-0.25*integral[...,i2-1]
-#                    if(j == 203):
-#                        print(W[maskd,j],i2)
-
+            coulomb = integral[...,IntRep[j]-1]
+            exchange = (integral[...,i1-1] if i1 > 0 else 0.0) + (integral[...,i2-1] if i2 > 0 else 0.0)
+            if open_shell:
+                W[0,:,j] = coulomb
+                W[1,:,j] = exchange
+            else:
+                W[:,j] = coulomb - 0.25*exchange
             j = j +1
-       
 
         return W
 

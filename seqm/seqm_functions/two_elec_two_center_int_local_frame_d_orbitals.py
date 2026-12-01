@@ -1276,7 +1276,7 @@ def two_elec_two_center_int_local_frame_d_orbitals(ni,nj,r0d, tore,
         riYX[...,101]=DPUz_Sq*1.154701*1.000000+DPUz_PPQtzx_onehalfQtxy*1.154701*1.333333
         
         #####Dz2Dxy|PxPy#####
-        riYX[...,400]=tildaDDQxy_PPQxy*1.000000*1.000000*1.1547005383793001
+        riYX[...,400]=tildaDDQxy_PPQxy*1.000000*1.000000*-1.1547005383793001
         
         #####Dz2Dxz|SPx#####
         riYX[...,154]=DDQpiz_SPUpi*0.577350*1.000000
@@ -1381,10 +1381,10 @@ def two_elec_two_center_int_local_frame_d_orbitals(ni,nj,r0d, tore,
         riYX[...,213]=DDQpiz_PPQpiz*1.000000*1.000000
         
         #####Dz2Dx2-y2|PxPx#####
-        riYX[...,257]=DDQxy_PPQxy*1.154701*1.000000
+        riYX[...,257]=DDQxy_PPQxy*-1.154701*1.000000
         
         #####Dz2Dx2-y2|PyPy#####
-        riYX[...,437]=-DDQxy_PPQxy*1.154701*1.000000
+        riYX[...,437]=-DDQxy_PPQxy*-1.154701*1.000000
         
         #####DyzDx2-y2|SPy#####
         riYX[...,304]=-DDQpiz_SPUpi*1.000000*1.000000

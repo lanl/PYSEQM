@@ -1,3 +1,5 @@
+from typing import NamedTuple, Optional
+
 import torch
 
 from seqm.utils.torch_compile import optional_compile_function
@@ -88,6 +90,12 @@ D_FLOCAL_MAP = [
     (44, [233, 234, 235, 236, 237, 238, 239, 240, 241, 242], [0, 2, 5, 9, 14, 20, 21, 27, 35, 44]),
 ]
 
+# D_FLOCAL_MAP as flat (column, W index, P index) lists: one gather, one product and one index_add
+D_FLOCAL_FLAT = tuple(
+    torch.tensor(idx, dtype=torch.long)
+    for idx in zip(*((col, w, p) for col, ws, ps in D_FLOCAL_MAP for w, p in zip(ws, ps)))
+)
+
 K_ind_9 = torch.tensor([
     [ 0, 1, 3, 6,10,15,21,28,36],
     [ 1, 2, 4, 7,11,16,22,29,37],
@@ -109,6 +117,8 @@ K_ind_4 = torch.tensor([
 # Rows of the (16, 16) index grids enumerate (i, j), columns enumerate (n, s).
 K_ROW_4 = K_ind_4[:, None, :, None].expand(4, 4, 4, 4).reshape(16, 16)
 K_COL_4 = K_ind_4[None, :, None, :].expand(4, 4, 4, 4).reshape(16, 16)
+K_ROW_9 = K_ind_9[:, None, :, None].expand(9, 9, 9, 9).reshape(81, 81)
+K_COL_9 = K_ind_9[None, :, None, :].expand(9, 9, 9, 9).reshape(81, 81)
 EMAT_SCALE_4 = torch.tensor([
     [1.0, 2.0, 2.0, 2.0],
     [0.0, 1.0, 2.0, 2.0],
@@ -182,50 +192,48 @@ def fock(
     Z,
     F0SD,
     G2SD,
+    two_center=None,
 ):
     """
     Construct the Fock matrix for an s,p (4 orbitals per atom) or s,p,d (9 orbitals per atom) basis.
+
+    ``two_center`` (from :func:`prepare_two_center`) holds the geometry-only arrangement of ``w``. Pass it when ``fock``
+    is called repeatedly for one geometry. When absent, a single call does not store the exchange gather, which it
+    would not use again.
     """
-    if not has_d and _fock_sp_dispatch is not None:
-        return _fock_sp_dispatch(nmol, molsize, P0, M, maskd, mask, idxi, idxj, w, gss, gpp, gsp, gp2, hsp)
+    if two_center is None:
+        two_center = prepare_two_center(w, maskd, mask, idxi, idxj, Z, has_d, store_exchange=False)
+    if not has_d:
+        kernel = _fock_sp_dispatch or _fock_sp_kernel
+        return kernel(nmol, molsize, P0, M, maskd, gss, gpp, gsp, gp2, hsp, two_center)
 
-    # 1) reshape density into blocks of shape (nbf,nbf)
-    nbf = D_NBF if has_d else DEFAULT_NBF
-    P = P0.view(nmol, molsize, nbf, molsize, nbf).transpose(2, 3).reshape(-1, nbf, nbf)
+    P = _blocks(P0, nmol, molsize, D_NBF)
+    F = _one_center(M.clone(), P, maskd, gss, gpp, gsp, gp2, hsp)
+    F = _d_contrib_one_center(F, P, W, two_center.d_blocks)
+    add_two_center(F, P, P, -0.5, two_center)
+    return _assemble(F, nmol, molsize, D_NBF)
 
-    # 2) start F with Hcore part
-    F = M.clone()
 
-    # 3) one-center (intra-atomic) ERI contributions
-    F = _one_center(F, P, maskd, gss, gpp, gsp, gp2, hsp)
+def _blocks(P, nmol, molsize, nbf):
+    """Atom-pair blocks of full matrices: (..., nmol, nbf*molsize, nbf*molsize) -> (..., nmol*molsize**2, nbf, nbf)."""
+    lead = P.shape[:-3]
+    return P.reshape(*lead, nmol, molsize, nbf, molsize, nbf).transpose(-3, -2).reshape(*lead, -1, nbf, nbf)
 
-    # 4) one-center ERI contributions from d-orbitals
-    atom_has_d = None
-    if has_d:
-        atom_has_d = has_d_shell(Z)
-        F = _d_contrib_one_center(F, P, W, maskd[atom_has_d])
 
-    # 5) two-center (coulomb J & exchange K) neighbor-atom terms
-    F = _two_center(F, P, w, maskd, mask, idxi, idxj, atom_has_d)
-
-    # 6) reassemble full Fock matrix
-    nrs = nbf * molsize
-    F_full = F.view(nmol, molsize, molsize, nbf, nbf).transpose(2, 3).reshape(nmol, nrs, nrs)
-    # symmetrize lower triangle since only the upper triangle of F has been built so far
-    F_full += F_full.triu(1).transpose(1, 2)
+def _assemble(F, nmol, molsize, nbf):
+    """Inverse of :func:`_blocks`, filling in the triangle of F that was not built."""
+    lead, nrs = F.shape[:-3], nbf * molsize
+    F_full = F.view(*lead, nmol, molsize, molsize, nbf, nbf).transpose(-3, -2).reshape(*lead, nmol, nrs, nrs)
+    F_full += F_full.triu(1).transpose(-1, -2)
     return F_full
 
 
-def _fock_sp_kernel(nmol, molsize, P0, M, maskd, mask, idxi, idxj, w, gss, gpp, gsp, gp2, hsp):
-    nbf = DEFAULT_NBF
-    P = P0.view(nmol, molsize, nbf, molsize, nbf).transpose(2, 3).reshape(-1, nbf, nbf)
-    F = M.clone()
-    F = _one_center(F, P, maskd, gss, gpp, gsp, gp2, hsp)
-    F = _two_center_sp(F, P, w, maskd, mask, idxi, idxj)
-    nrs = nbf * molsize
-    F_full = F.view(nmol, molsize, molsize, nbf, nbf).transpose(2, 3).reshape(nmol, nrs, nrs)
-    F_full += F_full.triu(1).transpose(1, 2)
-    return F_full
+def _fock_sp_kernel(nmol, molsize, P0, M, maskd, gss, gpp, gsp, gp2, hsp, two_center):
+    """Restricted s,p Fock build, without data-dependent shapes so that it can be compiled."""
+    P = _blocks(P0, nmol, molsize, DEFAULT_NBF)
+    F = _one_center(M.clone(), P, maskd, gss, gpp, gsp, gp2, hsp)
+    add_two_center(F, P, P, -0.5, two_center)
+    return _assemble(F, nmol, molsize, DEFAULT_NBF)
 
 
 # ——— Helper: one-center —————————————————————————————————————————————
@@ -262,18 +270,6 @@ def _one_center(F, P, maskd, gss, gpp, gsp, gp2, hsp):
     ij_1 = _cached_index(P_OFF_J, P.device)
     tmp[:, ij_0, ij_1] = Pdiag[:, ij_0, ij_1] * pp_fac_off.unsqueeze(-1)
 
-    # # (p,p) diag + (s,p)/(p,s)
-    # for i in range(1,4):
-    #     # (pp|pp)
-    #     Pp = Pdiag[:,i,i]
-    #     tmp[:,i,i] = Pss*sp_fac_1 + 0.5*Pp*gpp + (Pptot-Pp) * pp_fac_d
-    #     # (ss|pp)
-    #     tmp[:,0,i] = Pdiag[:,0,i] * sp_fac_2
-    #
-    # # (p,p*) off-diagonals
-    # for i,j in [(1,2),(1,3),(2,3)]:
-    #     tmp[:,i,j] = Pdiag[:,i,j] * pp_fac_off
-
     F[maskd] += tmp
     return F
 
@@ -281,124 +277,137 @@ def _one_center(F, P, maskd, gss, gpp, gsp, gp2, hsp):
 # ——— Helper: one-center with d-orbitals —————————————————————————————
 
 
+def _d_one_center_contract(W, Pnew):
+    """Contract the one-center d integrals W (n, 243) with packed densities Pnew (..., n, 45) into (..., n, 45)."""
+    col, w_idx, p_idx = (_cached_index(t, Pnew.device) for t in D_FLOCAL_FLAT)
+    out = torch.zeros_like(Pnew)
+    out.index_add_(-1, col, W[:, w_idx] * Pnew[..., p_idx])
+    return out
+
+
+def _pack_d(P, blocks):
+    """Lower triangles of the d-atom blocks of P (..., nblocks, 9, 9), off-diagonals doubled: (..., len(blocks), 45)."""
+    i0, i1 = _cached_index(TRIL_IDX_9, P.device)
+    return P[..., blocks, :, :][..., i0, i1] * _cached_tensor(WEIGHT_45, P.device, P.dtype)
+
+
 def _d_contrib_one_center(F, P, W, blocks):
-    """
-    Adds one-center terms from d-orbitals via the W-integrals.
-    ``blocks`` are the diagonal blocks of the atoms that have d orbitals; W vanishes everywhere else.
-    """
-    if blocks.numel() == 0:
-        return F
-    tril_idx = _cached_index(TRIL_IDX_9, P.device)  # lower-triangle coords
-    i0, i1 = tril_idx
-    tril_scale = _cached_tensor(WEIGHT_45, P.device, P.dtype)
-    Pnew = P[blocks][:, i0, i1] * tril_scale.unsqueeze(0)
-    W = W[blocks]
-
-    Floc = torch.zeros(blocks.shape[0], 45, device=P.device, dtype=P.dtype)
-
-    for col, w_idxs, p_idxs in D_FLOCAL_MAP:
-        Floc[:, col] = (W[:, w_idxs] * Pnew[:, p_idxs]).sum(dim=1)
-
-    Fb = F[blocks]
-    Fb[:, i1, i0] += Floc
-    F[blocks] = Fb
+    """Adds the one-center d-orbital terms; ``blocks`` are the diagonal blocks of the d atoms, W their integrals."""
+    i0, i1 = _cached_index(TRIL_IDX_9, P.device)
+    F[blocks[:, None], i1, i0] += _d_one_center_contract(W, _pack_d(P, blocks))
     return F
 
 
-# ——— Helper: two-center (J & K) —————————————————————————————————————
+# ——— Two-center terms (J & K), one kernel for every basis and spin treatment ———————
+#
+# w[pair, kl, mn] holds (kl|mn) over the packed lower triangle of each atom (10 entries for s,p; 45 with d). In the
+# s,p,d basis w is stored transposed relative to the s,p convention, so prepare_two_center transposes it and every pair
+# can then use the same kernel. What depends only on the geometry is arranged once per SCF solve and reused.
+
+_BASIS_TABLES = {
+    DEFAULT_NBF: (TRIL_IDX_4, WEIGHT_10, K_ROW_4, K_COL_4),
+    D_NBF: (TRIL_IDX_9, WEIGHT_45, K_ROW_9, K_COL_9),
+}
 
 
-def _two_center_sp(F, P, w, maskd, mask, idxi, idxj):
-    nbf = DEFAULT_NBF
-    tril_idx = _cached_index(TRIL_IDX_4, P.device)
-    weight_tc = _cached_tensor(WEIGHT_10, P.device, P.dtype)
-    i0, i1 = tril_idx
+class _PairGroup(NamedTuple):
+    """Pairs sharing one basis size: atom/pair block indices, integrals, and (optionally) the exchange gather."""
 
-    # Coulomb: J_A[n] = sum_m PA[m] w[m, n] and J_B[m] = sum_n w[m, n] PB[n], as batched mat-vec products.
-    PA = P[maskd[idxi]][:, i1, i0] * weight_tc
-    PB = P[maskd[idxj]][:, i1, i0] * weight_tc
-    J_A = torch.bmm(PA.unsqueeze(1), w).squeeze(1)
-    J_B = torch.bmm(w, PB.unsqueeze(2)).squeeze(2)
-
-    B = w.shape[0]
-    sumA = torch.zeros(B, nbf, nbf, device=P.device, dtype=P.dtype)
-    sumB = torch.zeros_like(sumA)
-    sumA[:, i1, i0] = J_A
-    sumB[:, i1, i0] = J_B
-
-    F.index_add_(0, maskd[idxi], sumB)
-    F.index_add_(0, maskd[idxj], sumA)
-
-    # Exchange: one gather of w into (pair, (i, j), (n, s)) order, then one mat-vec with -P/2.
-    row = _cached_index(K_ROW_4, P.device)
-    col = _cached_index(K_COL_4, P.device)
-    Pp = (-0.5 * P[mask]).reshape(B, nbf * nbf, 1)
-    F.index_add_(0, mask, torch.bmm(w[:, row, col], Pp).view(B, nbf, nbf))
-    return F
+    nbf: int
+    atom_i: torch.Tensor
+    atom_j: torch.Tensor
+    pair: torch.Tensor
+    w: torch.Tensor
+    wx: Optional[torch.Tensor] = None
 
 
-def _two_center(F, P, w, maskd, mask, idxi, idxj, atom_has_d):
+class TwoCenter(NamedTuple):
+    """Geometry-only data for the two-center terms; tensors only, so torch.compile does not recompile per geometry."""
+
+    groups: tuple
+    has_d: bool
+    d_blocks: Optional[torch.Tensor] = None  # diagonal blocks of the atoms with a d shell, in atom order
+
+
+def _exchange_matrix(g):
+    """(npairs, nbf**2, nbf**2): w arranged so that the exchange of a pair is one mat-vec with its P block."""
+    if g.wx is not None:
+        return g.wx
+    row, col = (_cached_index(t, g.w.device) for t in _BASIS_TABLES[g.nbf][2:])
+    return g.w[:, row, col]
+
+
+def prepare_two_center(w, maskd, mask, idxi, idxj, Z, has_d, store_exchange=True):
     """
-    Adds two-center (neighbor-atom) J and K contributions. ``atom_has_d`` flags the atoms with d orbitals,
-    None for an s,p basis.
+    Arrange w for :func:`add_two_center`. In the s,p,d basis the pairs without a d atom only use the 10x10 corner of
+    w and are handled in the s,p basis; only pairs with a d atom use the 45x45 blocks.
+
+    ``store_exchange`` keeps the exchange gather, about 3x the size of w, for repeated Fock builds; pass False for one.
     """
-    if atom_has_d is None:
-        return _two_center_sp(F, P, w, maskd, mask, idxi, idxj)
+    ai, aj = maskd[idxi], maskd[idxj]
+    d_blocks = None
+    if not has_d:
+        groups = [_PairGroup(DEFAULT_NBF, ai, aj, mask, w)]
+    else:
+        atom_has_d = has_d_shell(Z)
+        d_blocks = maskd[atom_has_d]
+        pair_d = atom_has_d[idxi] | atom_has_d[idxj]
+        sp, dp = (~pair_d).nonzero().squeeze(1), pair_d.nonzero().squeeze(1)
+        wt = w.transpose(1, 2)
+        groups = [
+            _PairGroup(DEFAULT_NBF, ai[sp], aj[sp], mask[sp], wt[sp, :10, :10].contiguous()),
+            _PairGroup(D_NBF, ai[dp], aj[dp], mask[dp], wt[dp].contiguous()),
+        ]
+    groups = [g for g in groups if g.pair.numel() > 0]
+    if store_exchange:
+        groups = [g._replace(wx=_exchange_matrix(g)) for g in groups]
+    return TwoCenter(tuple(groups), has_d, d_blocks)
 
-    # Pairs without d atoms only have the s,p block of w (stored transposed with d orbitals); use the fast s,p kernel.
-    pair_d = atom_has_d[idxi] | atom_has_d[idxj]
-    sp = (~pair_d).nonzero().squeeze(1)
-    _two_center_sp(
-        F[:, :4, :4], P[:, :4, :4], w[sp, :10, :10].transpose(1, 2), maskd, mask[sp], idxi[sp], idxj[sp]
-    )
-    dp = pair_d.nonzero().squeeze(1)
-    if dp.numel() == 0:
-        return F
-    w, mask, idxi, idxj = w[dp], mask[dp], idxi[dp], idxj[dp]
 
-    nbf = D_NBF
-    tril_idx = _cached_index(TRIL_IDX_9, P.device)
-    weight_tc = _cached_tensor(WEIGHT_45, P.device, P.dtype)
-    i0, i1 = tril_idx
+def _pair_group_terms(P_coulomb, P_exchange, exchange_scale, g):
+    """J blocks for atoms i and j, and K blocks for the pairs, one per spin of P_exchange (S, nblocks, nbf, nbf)."""
+    nbf, w = g.nbf, g.w
+    tril, weight, _, _ = _BASIS_TABLES[nbf]
+    i0, i1 = _cached_index(tril, w.device)
+    weight = _cached_tensor(weight, w.device, w.dtype)
 
-    # Pack intra-atomic blocks for neighbors A and B by multiplying the lower triangle blocks by 2
-    idxA, idxB = idxj, idxi
-    PA = (P[maskd[idxA]][:, i1, i0] * weight_tc).unsqueeze(-1)  # (...,nP,1)
-    PB = (P[maskd[idxB]][:, i1, i0] * weight_tc).unsqueeze(-2)  # (...,1,nP)
-
-    # J contributions: ∑ P * (μν|λσ)
-    # w has shape (nPairs, nP, nP)
-    J_A = (PA * w).sum(dim=1)  # shape (nPairs, nP)
-    J_B = (PB * w).sum(dim=2)
-
-    # scatter J back
-    B = w.shape[0]
-    sumA = torch.zeros(B, nbf, nbf, device=P.device, dtype=P.dtype)
+    # Coulomb: J_A[n] = sum_m P_A[m] w[m, n] and J_B[m] = sum_n w[m, n] P_B[n], on the doubled lower triangles
+    PA = P_coulomb[g.atom_i][:, i1, i0] * weight
+    PB = P_coulomb[g.atom_j][:, i1, i0] * weight
+    sumA = w.new_zeros(w.shape[0], nbf, nbf)
     sumB = torch.zeros_like(sumA)
-    sumA[:, i1, i0] = J_A
-    sumB[:, i1, i0] = J_B
+    sumA[:, i1, i0] = torch.bmm(PA.unsqueeze(1), w).squeeze(1)
+    sumB[:, i1, i0] = torch.bmm(w, PB.unsqueeze(2)).squeeze(2)
 
-    F.index_add_(0, maskd[idxA], sumB)
-    F.index_add_(0, maskd[idxB], sumA)
+    # Exchange: K[i, j] = sum_{n,s} w[ind[i,n], ind[j,s]] P[n, s], one mat-vec per pair with the spins as columns
+    Px = (exchange_scale * P_exchange[:, g.pair]).flatten(2).permute(1, 2, 0)
+    K = torch.bmm(_exchange_matrix(g), Px).reshape(w.shape[0], nbf, nbf, -1)
+    return sumA, sumB, K.permute(3, 0, 1, 2)
 
-    # K (exchange) contributions:  −½ ∑ P_{νσ} (μν|λσ)
-    Pp = -0.5 * P[mask]  # (nPairs, nbf, nbf)
 
-    Ksum = torch.zeros_like(sumA)
+def _top_left(t, nbf):
+    return t if t.shape[-1] == nbf else t[..., :nbf, :nbf]
 
-    ind = _cached_index(K_ind_9, P.device)
 
-    p_idx = ind.view(-1)  # (i*ν,)
-    w1 = w[:, p_idx, :].view(B, nbf, nbf, -1)  # last dim = nP, which is the packed index that packs nbf*nbf
+def add_two_center(F, P_coulomb, P_exchange, exchange_scale, two_center):
+    """
+    Add the two-center Coulomb and exchange terms to ``F`` in place.
 
-    # PM6's d-orbital integral layout aligns with upper-triangle P blocks.
-    Pp = Pp.transpose(1, 2)
-
-    for j in range(nbf):
-        w2 = w1[..., ind[j]]
-        k_block = (w2 * Pp.unsqueeze(1)).sum(dim=(2, 3))
-        Ksum[:, j, :] = k_block
-
-    F.index_add_(0, mask, Ksum)
-
+    F:           (nblocks, nbf, nbf) restricted, or (2, nblocks, nbf, nbf) for alpha and beta
+    P_coulomb:   (nblocks, nbf, nbf) total density
+    P_exchange:  the density whose exchange F feels, shaped like F
+    exchange_scale: -0.5 for the restricted total density, -1 for the spin densities
+    """
+    restricted = F.dim() == 3
+    for g in two_center.groups:
+        P_x = _top_left(P_exchange, g.nbf)
+        sumA, sumB, K = _pair_group_terms(
+            _top_left(P_coulomb, g.nbf), P_x[None] if restricted else P_x, exchange_scale, g
+        )
+        for spin in range(K.shape[0]):
+            # F[spin] is taken here: once one view of F is modified in place, a view made earlier cannot be
+            F_spin = _top_left(F if restricted else F[spin], g.nbf)
+            F_spin.index_add_(0, g.atom_i, sumB)
+            F_spin.index_add_(0, g.atom_j, sumA)
+            F_spin.index_add_(0, g.pair, K[spin])
     return F

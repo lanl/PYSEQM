@@ -14,6 +14,7 @@ from .diag import sym_eig_trunc, sym_eig_trunc1
 from .diag_d import sym_eig_trunc1d, sym_eig_truncd
 from .energy import elec_energy
 from .fermi_q import Fermi_Q
+from .fock import TwoCenter, prepare_two_center
 from .fock import fock as fock_restricted
 from .fock_u_batch import fock_u_batch
 from .G_XL_LR import G
@@ -94,6 +95,7 @@ class SCFProblem:
     Z: torch.Tensor
     F0SD: torch.Tensor
     G2SD: torch.Tensor
+    two_center: TwoCenter  # geometry-only arrangement of w for the two-center Fock terms
 
     @property
     def unrestricted(self):
@@ -155,6 +157,7 @@ def build_fock(problem, configuration, density):
         problem.Z,
         problem.F0SD,
         problem.G2SD,
+        problem.two_center,
     )
 
 
@@ -184,6 +187,9 @@ def build_initial_density(molecule, M):
 def make_scf_problem(molecule, M, w, W):
     """Gather the named tensor inputs used by every SCF algorithm."""
     parameters = molecule.parameters
+    two_center = prepare_two_center(
+        w, molecule.maskd, molecule.mask, molecule.idxi, molecule.idxj, molecule.Z, molecule.has_d
+    )
     return SCFProblem(
         M=M,
         w=w,
@@ -211,6 +217,7 @@ def make_scf_problem(molecule, M, w, W):
         Z=molecule.Z,
         F0SD=parameters["F0SD"],
         G2SD=parameters["G2SD"],
+        two_center=two_center,
     )
 
 
@@ -219,9 +226,6 @@ def make_density_builder(has_d, sp2, molsize, backward, scf_converger, openshell
     Returns a function Pnew = inner(F, nSH, nH, nHyd, nOcc) that
     applies exactly the right algorithm for your chosen flags.
     """
-    if openshell and has_d:
-        raise ValueError("d orbitals + open‐shell is not yet supported")
-
     if openshell and sp2[0]:
         raise ValueError("SP2 + open‐shell is not yet supported")
     # 1) pick the “core” step function
@@ -341,7 +345,7 @@ def scf_forward0(problem, P, configuration, backward=False, verbose=True):
     INPUT:
     M: core part of Fock matrix
     w: 2c-2e integrals (s,p)
-    W: one-center d integrals, zero without d orbitals.)
+    W: one-center d integrals of the d atoms, see ``calc_integral``
     """
     M = problem.M
     nHydro, nHeavy, nSuperHeavy, nOccMO = problem.nHydro, problem.nHeavy, problem.nSuperHeavy, problem.nOccMO
@@ -999,6 +1003,7 @@ def scf_forward3(problem, P, configuration, backward=False, verbose=False):
                     Z,
                     F0SD,
                     G2SD,
+                    problem.two_center,
                 )
 
                 PO1 = Canon_DM_PRT(FO1, Temp, nHeavy, nHydro, QQ, e, mu0, CANON_DM_PRT_ITER, kB, Occ_mask)
@@ -1103,7 +1108,12 @@ def _scf_density_map(P, problem, configuration):
 
 
 def _scf_problem_with_inputs(problem, tensors):
-    return replace(problem, **dict(zip(_SCF_DIFF_NAMES, tensors)))
+    """``problem`` with its differentiable inputs replaced; the two-center data is rebuilt from the new w."""
+    new = replace(problem, **dict(zip(_SCF_DIFF_NAMES, tensors)))
+    two_center = prepare_two_center(
+        new.w, new.maskd, new.mask, new.idxi, new.idxj, new.Z, problem.two_center.has_d, store_exchange=False
+    )
+    return replace(new, two_center=two_center)
 
 
 @torch.no_grad()
@@ -1507,34 +1517,16 @@ def scf_loop(
     unrestricted = molecule.nocc.dim() == 2
     if not torch.is_tensor(P):
         P = build_initial_density(molecule, M)
-    if molecule.has_d:  # d orbitals do not work here. ignore this part
-        if unrestricted:  # open shell
-            raise NotImplementedError("UHF with d orbitals is not implemented yet")
-            # W, W_exch = calc_integral_os(
-            #     molecule.parameters["s_orb_exp_tail"],
-            #     molecule.parameters["p_orb_exp_tail"],
-            #     molecule.parameters["d_orb_exp_tail"],
-            #     molecule.Z,
-            #     nmol * molecule.molsize * molecule.molsize,
-            #     molecule.maskd,
-            #     P,
-            #     molecule.parameters["F0SD"],
-            #     molecule.parameters["G2SD"],
-            # )
-            # W = torch.stack((W, W_exch))
-            # # print(W_exch)
-        else:
-            W = calc_integral(
-                molecule.parameters["s_orb_exp_tail"],
-                molecule.parameters["p_orb_exp_tail"],
-                molecule.parameters["d_orb_exp_tail"],
-                molecule.Z,
-                nmol * molecule.molsize * molecule.molsize,
-                molecule.maskd,
-                P,
-                molecule.parameters["F0SD"],
-                molecule.parameters["G2SD"],
-            )
+    if molecule.has_d:
+        W = calc_integral(
+            molecule.parameters["s_orb_exp_tail"],
+            molecule.parameters["p_orb_exp_tail"],
+            molecule.parameters["d_orb_exp_tail"],
+            molecule.Z,
+            molecule.parameters["F0SD"],
+            molecule.parameters["G2SD"],
+            open_shell=unrestricted,
+        )
     else:
         W = torch.tensor([0], device=molecule.nocc.device)
 

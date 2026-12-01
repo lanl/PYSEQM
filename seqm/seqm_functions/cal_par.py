@@ -396,6 +396,11 @@ def AIJL(Z1, Z2, N1, N2, L):
 HPP_MIN = 0.1
 
 
+def clamped_hpp(gpp, gp2):
+    """hpp = (g_pp - g_p2) / 2 constrained as MOPAC does; the quadrupole additive terms are derived from this."""
+    return (0.5 * (gpp - gp2)).clamp_min(HPP_MIN)
+
+
 def sp_additive_terms(const, Z, zetas, zetap, gss, gpp, gp2, hsp):
     """
     Per-atom multipole charge separations and additive terms of the s/p two-center integrals.
@@ -409,7 +414,7 @@ def sp_additive_terms(const, Z, zetas, zetap, gss, gpp, gp2, hsp):
     """
     isX = Z > 1  # atoms with a p shell, He included (MOPAC calpar computes dd and qq for it)
     qn0 = const.qn[Z]
-    hpp = (0.5 * (gpp - gp2)).clamp_min(HPP_MIN)
+    hpp = clamped_hpp(gpp, gp2)
 
     dd = torch.zeros_like(qn0)
     qq = torch.zeros_like(qn0)

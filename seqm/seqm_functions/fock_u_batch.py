@@ -1,17 +1,16 @@
 import torch
 
 from .fock import (
-    D_FLOCAL_MAP,
     D_NBF,
     DEFAULT_NBF,
-    TRIL_IDX_4,
     TRIL_IDX_9,
-    WEIGHT_10,
-    WEIGHT_45,
-    K_ind_4,
-    K_ind_9,
+    _assemble,
+    _blocks,
     _cached_index,
-    _cached_tensor,
+    _d_one_center_contract,
+    _pack_d,
+    add_two_center,
+    prepare_two_center,
 )
 
 
@@ -38,63 +37,28 @@ def fock_u_batch(
     Z,
     F0SD,
     G2SD,
+    two_center=None,
 ):
     """
-    construct fock matrix
+    Unrestricted Fock matrices of shape (nmol, 2, nbf*molsize, nbf*molsize), nbf = 9 with d orbitals, else 4.
 
-    P0 : total density matrix, P0 = Palpha + Pbeta, Palpha==Pbeta,
-        shape (nmol, 4*molsize, 4*molsize)
-        for closed shell molecule only, RHF is used, alpha and beta has same WF
-    M : Hcore in the shape of (nmol*molsize**2,4,4)
-    to construct Hcore from M, check hcore.py
-    Hcore = M.reshape(nmol,molsize,molsize,4,4) \
-             .transpose(2,3) \
-             .reshape(nmol, 4*molsize, 4*molsize)
-
-    maskd : mask for diagonal block for M, shape(ntotatoms,)
-    M[maskd] take out the diagonal block
-    gss, gpp, gsp, shape (ntotatoms, )
-    P0: shape (nmol, 4*molsize, 4*molsize)
+    P0: (nmol, 2, nbf*molsize, nbf*molsize), the alpha and beta densities
+    M: Hcore as atom-pair blocks (nmol*molsize**2, nbf, nbf), see hcore.py
+    W: one-center d integrals of the d atoms, (2, n_d, 243), from ``calc_integral(open_shell=True)``
+    two_center: from ``fock.prepare_two_center``; built here when absent
     """
     nbf = D_NBF if has_d else DEFAULT_NBF
-    P_tot = (
-        (P0[:, 0] + P0[:, 1])
-        .reshape((nmol, molsize, nbf, molsize, nbf))
-        .transpose(2, 3)
-        .reshape(nmol * molsize * molsize, nbf, nbf)
-    )
+    P_spin = _blocks(P0.transpose(0, 1), nmol, molsize, nbf)
+    P_tot = P_spin.sum(0)
+    F = M.expand(2, -1, -1, -1).clone()
 
-    P_spin = (
-        P0.transpose(0, 1)
-        .reshape((2, nmol, molsize, nbf, molsize, nbf))
-        .transpose(3, 4)
-        .reshape(2, nmol * molsize * molsize, nbf, nbf)
-    )
-
-    F_ = M.expand(2, -1, -1, -1).clone()
-
-    # one-center (intra-atomic) ERI contributions
-    F_ = _one_center_u(F_, P_tot, P_spin, maskd, gss, gpp, gsp, gp2, hsp)
-
-    # one-center ERI contributions from d-orbitals
+    if two_center is None:
+        two_center = prepare_two_center(w, maskd, mask, idxi, idxj, Z, has_d, store_exchange=False)
+    F = _one_center_u(F, P_tot, P_spin, maskd, gss, gpp, gsp, gp2, hsp)
     if has_d:
-        F_ = _d_contrib_one_center_u(F_, P_tot, P_spin, W, maskd)
-
-    # 5) two-center (coulomb J & exchange K) neighbor-atom terms
-    F_ = _two_center_u(F_, P_tot, P_spin, w, maskd, mask, idxi, idxj, has_d)
-
-    # 6) reassemble full Fock matrix
-    nrs = nbf * molsize
-    F_full = (
-        F_.view(2, nmol, molsize, molsize, nbf, nbf)
-        .transpose(3, 4)
-        .reshape(2, nmol, nrs, nrs)
-        .transpose(0, 1)
-    )
-    # symmetrize upper triangle since only the lower triangle of F has been built so far
-    F_full += F_full.triu(1).transpose(2, 3)
-
-    return F_full
+        F = _d_contrib_one_center_u(F, P_tot, P_spin, W, two_center.d_blocks)
+    add_two_center(F, P_tot, P_spin, -1.0, two_center)
+    return _assemble(F, nmol, molsize, nbf).transpose(0, 1)
 
 
 def _one_center_u(F, Ptot, P_spin, maskd, gss, gpp, gsp, gp2, hsp):
@@ -140,129 +104,12 @@ def _one_center_u(F, Ptot, P_spin, maskd, gss, gpp, gsp, gp2, hsp):
     return F
 
 
-def _d_contrib_one_center_u(F, P_tot, P_spin, W, maskd):
-    """
-    Adds one-center d-orbital terms for UHF:
-      F:       (2, ncenters, 9, 9)
-      P_tot:   (ncenters, 9, 9)    = Palpha + Pbeta
-      P_spin:  (2, ncenters, 9, 9)  P_spin[0]=Palpha, P_spin[1]=Pbeta
-      W:       (ncenters, 243)      three-center integrals
-      maskd:   bool[ncenters]       selects on-atom blocks
-    """
-    dtype, device = F.dtype, F.device
-
-    # lower-triangle coords & scaling
-    tril_idx = _cached_index(TRIL_IDX_9, device)
-    i0, i1 = tril_idx
-    tril_scale = _cached_tensor(WEIGHT_45, device, dtype)
-
-    # extract only the on-atom blocks
-    Ptot_d = P_tot[maskd]  # (nc, 9, 9)
-    Palpha_d = P_spin[0, maskd]  # (nc, 9, 9)
-    Pbeta_d = P_spin[1, maskd]
-
-    # pack the (i1,i0) entries into length-45 vectors
-    Pnew_tot = Ptot_d[:, i0, i1] * tril_scale.unsqueeze(0)  # (nc, 45)
-    Pnew_alpha = Palpha_d[:, i0, i1] * tril_scale.unsqueeze(0)
-    Pnew_beta = Pbeta_d[:, i0, i1] * tril_scale.unsqueeze(0)
-
-    nc = Pnew_tot.shape[0]
-    Wd = W[maskd]  # (nc, 243)
-
-    # build local F contributions for alpha and beta
-    Floc_alpha = torch.zeros(nc, 45, device=device, dtype=dtype)
-    Floc_beta = torch.zeros(nc, 45, device=device, dtype=dtype)
-
-    for col, w_idxs, p_idxs in D_FLOCAL_MAP:
-        Jcol = (Wd[:, w_idxs] * Pnew_tot[:, p_idxs]).sum(dim=1)
-        Kcol_alpha = (Wd[:, w_idxs] * Pnew_alpha[:, p_idxs]).sum(dim=1)
-        Kcol_beta = (Wd[:, w_idxs] * Pnew_beta[:, p_idxs]).sum(dim=1)
-
-        # Coulomb minus half-exchange
-        Floc_alpha[:, col] = Jcol - 0.5 * Kcol_alpha
-        Floc_beta[:, col] = Jcol - 0.5 * Kcol_beta
-
-    F[0, maskd, i1, i0] += Floc_alpha
-    F[1, maskd, i1, i0] += Floc_beta
-    return F
-
-
-def _two_center_u(F, P_tot, P_spin, w, maskd, mask, idxi, idxj, has_d):
-    """
-    Adds two-center (neighbor-atom) J & K contributions for UHF.
-
-    F        : Tensor of shape (2, nPairs, nbf, nbf) – spin‐stacked Fock blocks
-    P_spin   : Tensor of shape (2, nPairs, nbf, nbf) – P_spin[0]=Pα, P_spin[1]=Pβ
-    P_tot    : Tensor of shape (nPairs, nbf, nbf)    – Pα + Pβ for Coulomb
-    w        : Tensor of shape (nPairs, nP, nP)       – two‐center integrals
-    maskd    : Boolean mask of length nPairs selecting “A” blocks
-    mask     : Boolean mask of length nPairs selecting pairs for exchange
-    idxi, idxj : LongTensors of length nPairs giving neighbor‐pair indices
-    has_d: whether the basis includes d orbitals
-
-    Returns: F updated in‐place with J/K for both α and β channels.
-    """
-    # pick basis‐size‐dependent parameters
-    if has_d:
-        nbf = D_NBF
-        tril_idx = _cached_index(TRIL_IDX_9, F.device)
-        weight_tc = _cached_tensor(WEIGHT_45, F.device, F.dtype)
-    else:
-        nbf = DEFAULT_NBF
-        tril_idx = _cached_index(TRIL_IDX_4, F.device)
-        weight_tc = _cached_tensor(WEIGHT_10, F.device, F.dtype)
-
-    i0, i1 = tril_idx
-
-    # neighbor‐pair ordering: A and B centers
-    idxA, idxB = (idxj, idxi) if has_d else (idxi, idxj)
-
-    # ——— Coulomb (J) ———
-    # pack P_tot for A and B blocks
-    PA = (P_tot[maskd[idxA]][:, i1, i0] * weight_tc).unsqueeze(-1)  # (nPairs, nP, 1)
-    PB = (P_tot[maskd[idxB]][:, i1, i0] * weight_tc).unsqueeze(-2)  # (nPairs, 1, nP)
-
-    # contract to get J contributions
-    J_A = (PA * w).sum(dim=1)  # (nPairs, nP)
-    J_B = (PB * w).sum(dim=2)
-
-    # scatter J back into each spin‐block
-    B = w.shape[0]
-    sumA = torch.zeros(B, nbf, nbf, device=F.device, dtype=F.dtype)
-    sumB = torch.zeros_like(sumA)
-    sumA[:, i1, i0] = J_A
-    sumB[:, i1, i0] = J_B
-
-    # both α and β see the same Coulomb
-    F[0].index_add_(0, maskd[idxA], sumB)
-    F[0].index_add_(0, maskd[idxB], sumA)
-    F[1].index_add_(0, maskd[idxA], sumB)
-    F[1].index_add_(0, maskd[idxB], sumA)
-
-    # ——— Exchange (K) ———
-    # prepare indirect indexing
-    ind = _cached_index(K_ind_9 if has_d else K_ind_4, F.device)
-    p_idx = ind.view(-1)  # (nbf*nbf,)
-    w1 = w[:, p_idx, :].view(B, nbf, nbf, -1)
-
-    # for each spin, build and scatter its exchange
-    # same‐spin density, with the -½ factor
-    Pp = -P_spin[:, mask]  # (nExPairs, nbf, nbf)
-    Ksum = torch.zeros(2, B, nbf, nbf, device=F.device, dtype=F.dtype)
-
-    if has_d:
-        Pp = Pp.transpose(2, 3)  # align for d‐orbitals
-
-    for j in range(nbf):
-        w2 = w1[..., ind[j]]
-        k_block = (w2 * Pp.unsqueeze(2)).sum(dim=(3, 4))
-        if has_d:
-            Ksum[..., j, :] = k_block
-        else:
-            Ksum[..., :, j] = k_block
-
-    F.index_add_(1, mask, Ksum)
-
+def _d_contrib_one_center_u(F, P_tot, P_spin, W, blocks):
+    """Adds the one-center d-orbital terms: F_sigma += J[P_total] - 1/2 K[P_sigma]. ``blocks``, W: the d atoms'."""
+    i0, i1 = _cached_index(TRIL_IDX_9, F.device)
+    J = _d_one_center_contract(W[0], _pack_d(P_tot, blocks))
+    K = _d_one_center_contract(W[1], _pack_d(P_spin, blocks))
+    F[:, blocks[:, None], i1, i0] += J - 0.5 * K
     return F
 
 
