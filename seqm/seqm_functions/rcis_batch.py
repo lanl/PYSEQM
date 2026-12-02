@@ -29,6 +29,11 @@ from .rcis_solver import make_rcis_response_builder, rcis_inputs, run_native_rci
 _makeA_diag_dispatch = None
 
 
+def davidson_precondition(residual, denominator, floor=1.0e-6):
+    safe = denominator.abs().clamp_min(floor).copysign(denominator)
+    return residual / safe
+
+
 def enable_rcis_compile(mode=None, **options):
     """Compile the diagonal-block part of the CIS two-electron contraction; the exchange stays a cuBLAS bmm."""
     global _makeA_diag_dispatch
@@ -142,7 +147,10 @@ def _run_uniform_davidson(
     chunk_plan_cache = {}
     roots_not_converged = torch.zeros(nmol, nroots, dtype=torch.bool, device=device)
     H_cache = torch.zeros(nmol, maxSubspacesize, maxSubspacesize, dtype=dtype, device=device)
-    rebuild_H = torch.ones(nmol, dtype=torch.bool, device=device)
+    # host copies of vstart/vend avoid a device sync per molecule
+    vstart_h = [0] * nmol
+    vend_h = [int(nstart)] * nmol
+    rebuild_H = [True] * nmol
 
     while davidson_iter <= max_iter:  # Davidson loop
         V_batched, batch_idx, abs_idx, mask = gather_new_subspace(V, vstart, vend, done)
@@ -155,15 +163,17 @@ def _run_uniform_davidson(
         )
         scatter_new_subspace(HV, HV_batch, batch_idx, abs_idx, mask)
 
-        vend_max = int(torch.max(vend).item())
+        vend_max = max(vend_h)
         active_mask = ~done
         # Only the rows added this iteration are new, so update just those rows and columns of the cached H
         for i in torch.nonzero(active_mask).squeeze(1).tolist():
             # vstart is advanced past a collapse, so a collapsed molecule needs the explicit rebuild flag
-            start, stop = (0 if rebuild_H[i] else int(vstart[i])), int(vend[i])
-            H_cache[i, :stop, start:stop] = V[i, :stop] @ HV[i, start:stop].T
-            H_cache[i, start:stop, :stop] = V[i, start:stop] @ HV[i, :stop].T
-        rebuild_H.zero_()
+            start, stop = (0 if rebuild_H[i] else vstart_h[i]), vend_h[i]
+            # H is symmetric, so the new rows are the transpose of the new columns
+            h_new = V[i, :stop] @ HV[i, start:stop].T
+            H_cache[i, :stop, start:stop] = h_new
+            H_cache[i, start:stop, :start] = h_new[:start].T
+        rebuild_H = [False] * nmol
         H = H_cache[:, :vend_max, :vend_max]
 
         davidson_iter = davidson_iter + 1
@@ -201,21 +211,24 @@ def _run_uniform_davidson(
             vstart[collapse_mask] = 0
             vend[collapse_mask] = nroots
             n_collapses[collapse_mask] += 1
-            rebuild_H[collapse_mask] = True
+            for i in torch.nonzero(collapse_mask).squeeze(1).tolist():
+                vstart_h[i], vend_h[i], rebuild_H[i] = 0, nroots, True
 
         # Orthogonalize the residual vectors for molecules
         orthogonalize_mask = (~done) & (~mol_converged)  # & (~collapse_condition)
         mols_to_ortho = torch.nonzero(orthogonalize_mask).squeeze(1)
 
         # Molecules converge at different rates so we have to loop through molecules one by one
-        for i in mols_to_ortho:
-            newsubspace = residual[i, roots_not_converged[i], :] / (
-                e_val_n[i, roots_not_converged[i]].unsqueeze(1) - approxH[i].unsqueeze(0)
+        for i in mols_to_ortho.tolist():
+            newsubspace = davidson_precondition(
+                residual[i, roots_not_converged[i], :],
+                e_val_n[i, roots_not_converged[i]].unsqueeze(1) - approxH[i].unsqueeze(0),
             )
 
-            vstart[i] = vend[i]
-            vend[i] = orthogonalize_to_current_subspace(V[i], newsubspace, vend[i], vector_tol)
-            if vend[i] - vstart[i] == 0:
+            vstart_h[i] = vend_h[i]
+            vend_h[i] = orthogonalize_to_current_subspace(V[i], newsubspace, vend_h[i], vector_tol)
+            vstart[i], vend[i] = vstart_h[i], vend_h[i]
+            if vend_h[i] - vstart_h[i] == 0:
                 done[i] = True
                 if resid_norm[i].max() > root_tol:
                     warnings.warn(

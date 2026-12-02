@@ -35,14 +35,21 @@ def scatter_new_subspace(destination, values, batch_idx, abs_idx, mask):
 
 
 def update_subspace_status(
-    done, roots_not_converged, vend, max_subspace_size, full_space_size, iteration, n_iters
+    done,
+    roots_not_converged,
+    vend,
+    max_subspace_size,
+    full_space_size,
+    iteration,
+    n_iters,
+    vectors_per_root=1,
 ):
     """Record convergence and identify subspaces that need collapse."""
     molecule_converged = roots_not_converged.sum(dim=1) == 0
     done_this_iteration = (~done) & molecule_converged
     done[done_this_iteration] = True
     n_iters[done_this_iteration] = iteration
-    collapse_condition = (roots_not_converged.sum(dim=1) + vend > max_subspace_size) & (
+    collapse_condition = (vectors_per_root * roots_not_converged.sum(dim=1) + vend > max_subspace_size) & (
         max_subspace_size != full_space_size
     )
     collapse_mask = (~done) & (~molecule_converged) & collapse_condition

@@ -11,7 +11,7 @@ from .excited_state_utils import (
     scatter_new_subspace,
     update_subspace_status,
 )
-from .rcis_batch import matrix_vector_product_batched, rcis_analysis
+from .rcis_batch import davidson_precondition, matrix_vector_product_batched, rcis_analysis
 
 
 def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
@@ -83,6 +83,12 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
     # print("-" * len(header))
 
     chunk_plan_cache = {}
+    A_cache = torch.zeros(nmol, maxSubspacesize, maxSubspacesize, dtype=dtype, device=device)
+    B_cache = torch.zeros_like(A_cache)
+    # host copies of vstart/vend avoid a device sync per molecule
+    vstart_h = [0] * nmol
+    vend_h = [int(nstart)] * nmol
+    rebuild = [True] * nmol
     while davidson_iter <= max_iter:  # Davidson loop
         V_batched, batch_idx, abs_idx, mask = gather_new_subspace(V, vstart, vend)
 
@@ -93,12 +99,23 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
         scatter_new_subspace(AV, AV_batch, batch_idx, abs_idx, mask)
         scatter_new_subspace(BV, BV_batch, batch_idx, abs_idx, mask)
 
-        vend_max = int(torch.max(vend).item())
-        A = torch.einsum("bno,bro->bnr", V[:, :vend_max], AV[:, :vend_max])
-        B = torch.einsum("bno,bro->bnr", V[:, :vend_max], BV[:, :vend_max])
-        ApB = A
+        # A and B are symmetric: project only the new columns and mirror them into the new rows.
+        # Entries beyond vend must stay zero because rpa_subspace_eig relies on that padding.
+        for i in torch.nonzero(~done).squeeze(1).tolist():
+            if rebuild[i]:
+                A_cache[i].zero_()
+                B_cache[i].zero_()
+            start, stop = (0 if rebuild[i] else vstart_h[i]), vend_h[i]
+            for cache, MV in ((A_cache, AV), (B_cache, BV)):
+                new_cols = V[i, :stop] @ MV[i, start:stop].T
+                cache[i, :stop, start:stop] = new_cols
+                cache[i, start:stop, :start] = new_cols[:start].T
+            rebuild[i] = False
+        vend_max = max(vend_h)
+        A = A_cache[:, :vend_max, :vend_max]
+        B = B_cache[:, :vend_max, :vend_max]
+        ApB = A + B
         AmB = A - B
-        ApB += B  # Make A+B
 
         davidson_iter = davidson_iter + 1
         # Diagonalize the subspace hamiltonian
@@ -111,13 +128,14 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
         # amplitude_X, amplitude_Y, resid_norm, correction_direction = calc_rpa_residue(AV,BV,X,Y,V,vend_max,e_val_n)
 
         # correction_direction /= (e_val_n.unsqueeze(2) - approxH.unsqueeze(1)) # Davidson preconditioning
-        correction_directionR /= e_val_n.unsqueeze(2) - approxH.unsqueeze(1)  # Davidson preconditioning
-        correction_directionL /= e_val_n.unsqueeze(2) - approxH.unsqueeze(1)  # Davidson preconditioning
+        inv_denom = davidson_precondition(1.0, e_val_n.unsqueeze(2) - approxH.unsqueeze(1))
+        correction_directionR = correction_directionR * inv_denom
+        correction_directionL = correction_directionL * inv_denom
 
         roots_not_converged = resid_norm > root_tol
 
         mol_converged, done_this_loop, collapse_mask = update_subspace_status(
-            done, roots_not_converged, vend, maxSubspacesize, nov, davidson_iter, n_iters
+            done, roots_not_converged, vend, maxSubspacesize, nov, davidson_iter, n_iters, vectors_per_root=2
         )
         amplitude_store[0, done_this_loop] = amplitude_X[done_this_loop]
         amplitude_store[1, done_this_loop] = amplitude_Y[done_this_loop]
@@ -126,37 +144,42 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
         if collapse_mask.sum() > 0:
             # collapsing subspace means that the guess space will be reset to 2*nroots vectors. Following that, the roots that didn't converge this cycle
             # will also be added to the guess space. So we have to check if all these vectors will fit in
-            if torch.any(roots_not_converged[collapse_mask].sum(dim=1) + 2 * nroots > maxSubspacesize):
+            if torch.any(2 * roots_not_converged[collapse_mask].sum(dim=1) + 2 * nroots > maxSubspacesize):
                 raise Exception("Insufficient memory to perform subspace expansion following collapse")
 
             mols_to_collapse = torch.nonzero(collapse_mask).squeeze(1)
             XY_ = torch.cat((X[collapse_mask], Y[collapse_mask]), dim=2)
             XY_, _ = torch.linalg.qr(XY_, mode="reduced")
-            for i in mols_to_collapse:
-                vend_i = vend[i]
-                V[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", XY_[i], V[i, :vend_i, :])
-                AV[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", XY_[i], AV[i, :vend_i, :])
-                BV[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", XY_[i], BV[i, :vend_i, :])
+            # XY_ only has rows for the collapsing molecules
+            for k, i in enumerate(mols_to_collapse.tolist()):
+                vend_i = vend_h[i]
+                rotation = XY_[k, :vend_i]
+                V[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, V[i, :vend_i, :])
+                AV[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, AV[i, :vend_i, :])
+                BV[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, BV[i, :vend_i, :])
             V[collapse_mask, 2 * nroots :] = 0
             AV[collapse_mask, 2 * nroots :] = 0
             BV[collapse_mask, 2 * nroots :] = 0
             vstart[collapse_mask] = 0
             vend[collapse_mask] = 2 * nroots
             n_collapses[collapse_mask] += 1
+            for i in mols_to_collapse.tolist():
+                vstart_h[i], vend_h[i], rebuild[i] = 0, 2 * nroots, True
 
         # Orthogonalize the residual vectors for molecules
         orthogonalize_mask = (~done) & (~mol_converged)  # & (~collapse_condition)
         mols_to_ortho = torch.nonzero(orthogonalize_mask).squeeze(1)
-        for i in mols_to_ortho:
+        for i in mols_to_ortho.tolist():
             # newsubspace = correction_direction[i,roots_not_converged[i],:]
             # newsubspace = torch.cat((correction_directionR[i,roots_not_converged[i],:],correction_directionL[i,roots_not_converged[i],:]),dim=0)
 
-            vstart[i] = vend[i]
+            vstart_h[i] = vend_h[i]
             newsubspace = correction_directionR[i, roots_not_converged[i], :]
-            vend[i] = orthogonalize_to_current_subspace(V[i], newsubspace, vend[i], vector_tol)
+            vend_h[i] = orthogonalize_to_current_subspace(V[i], newsubspace, vend_h[i], vector_tol)
             newsubspace = correction_directionL[i, roots_not_converged[i], :]
-            vend[i] = orthogonalize_to_current_subspace(V[i], newsubspace, vend[i], vector_tol)
-            if vend[i] - vstart[i] == 0:
+            vend_h[i] = orthogonalize_to_current_subspace(V[i], newsubspace, vend_h[i], vector_tol)
+            vstart[i], vend[i] = vstart_h[i], vend_h[i]
+            if vend_h[i] - vstart_h[i] == 0:
                 done[i] = True
                 amplitude_store[0, i] = amplitude_X[i]
                 amplitude_store[1, i] = amplitude_Y[i]
