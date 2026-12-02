@@ -77,6 +77,34 @@ def _packed_to_padded_index(nHeavy, nHydro, norb):
     return torch.where(valid, idx, torch.zeros_like(idx)), valid
 
 
+class _Reindex(torch.autograd.Function):
+    """``out[b, i, j] = x[b, fi[b, i], fi[b, j]]`` (masked); the adjoint is the same gather with the inverse map.
+
+    Avoids the atomic scatter-add that autograd's advanced-indexing backward uses, which is slow on GPU.
+    """
+
+    @staticmethod
+    def forward(ctx, x, fi, fvalid, bi, bvalid):
+        ctx.maps = (fi, fvalid, bi, bvalid)
+        b = torch.arange(x.shape[0], device=x.device)[:, None, None]
+        return x[b, fi[:, :, None], fi[:, None, :]] * (fvalid[:, :, None] & fvalid[:, None, :])
+
+    @staticmethod
+    def backward(ctx, g):
+        fi, fvalid, bi, bvalid = ctx.maps
+        return _Reindex.apply(g, bi, bvalid, fi, fvalid), None, None, None, None
+
+
+def _padded_to_packed_index(nHeavy, nHydro, size):
+    """Inverse of ``_packed_to_padded_index``: packed position of each padded orbital (nmol, size), and validity."""
+    nho = (4 * nHeavy).reshape(-1, 1)
+    q = torch.arange(size, device=nho.device)[None, :]
+    r = q - nho
+    valid = (q < nho) | ((r >= 0) & (r % 4 == 0) & (r // 4 < nHydro.reshape(-1, 1)))
+    inv = torch.where(q < nho, q.expand_as(r), nho + r.div(4, rounding_mode="floor"))
+    return torch.where(valid, inv, torch.zeros_like(inv)), valid
+
+
 def pack(x, nHeavy, nHydro):
     nho = 4 * nHeavy
     if x.dim() == 2:
@@ -93,8 +121,8 @@ def pack(x, nHeavy, nHydro):
 
     norb = int((nho + nHydro).max().item())
     idx, valid = _packed_to_padded_index(nHeavy, nHydro, norb)
-    b = torch.arange(x.shape[0], device=x.device)[:, None, None]
-    return x[b, idx[:, :, None], idx[:, None, :]] * (valid[:, :, None] & valid[:, None, :])
+    inv, ivalid = _padded_to_packed_index(nHeavy, nHydro, x.shape[-1])
+    return _Reindex.apply(x, idx, valid, inv, ivalid)
 
 
 def unpack(x0, nHeavy, nHydro, size):
@@ -109,8 +137,5 @@ def unpack(x0, nHeavy, nHydro, size):
         return _unpack_batch_same(x0, nho[0].item(), nHydro[0].item(), size)
 
     idx, valid = _packed_to_padded_index(nHeavy, nHydro, x0.shape[-1])
-    b = torch.arange(x0.shape[0], device=x0.device)[:, None, None]
-    x = torch.zeros((x0.shape[0], size, size), dtype=x0.dtype, device=x0.device)
-    # padding positions all point at index 0 but add zero
-    mask = valid[:, :, None] & valid[:, None, :]
-    return x.index_put((b, idx[:, :, None], idx[:, None, :]), x0 * mask, accumulate=True)
+    inv, ivalid = _padded_to_packed_index(nHeavy, nHydro, size)
+    return _Reindex.apply(x0, inv, ivalid, idx, valid)

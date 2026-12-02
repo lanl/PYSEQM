@@ -203,6 +203,8 @@ class additive_term_rho2(torch.autograd.Function):
 
 # golden-section steps to shrink the bracket [0.1, 5] below 1e-8 (it shrinks by 0.618 every step)
 _POIJ_NITER = 42
+# below this many elements the search is launch-bound on a GPU, so it runs on the CPU
+_POIJ_CPU_MAX = 20000
 
 
 def POIJ(L, D, FG):
@@ -212,8 +214,11 @@ def POIJ(L, D, FG):
     """
     if L == 0:
         return 0.5 * ev / FG
-    FG64 = FG.detach().to(torch.float64)
-    DSQ = torch.as_tensor(D, dtype=torch.float64, device=FG.device).detach() ** 2
+    if FG.numel() == 0:  # sp methods have no d-orbital elements; skip the kernel launches
+        return torch.zeros_like(FG)
+    dev = "cpu" if FG.numel() < _POIJ_CPU_MAX else FG.device
+    FG64 = FG.detach().to(dev, torch.float64)
+    DSQ = torch.as_tensor(D, dtype=torch.float64, device=dev).detach() ** 2
     DSQ = DSQ.expand_as(FG64)
 
     if L == 1:
@@ -241,7 +246,7 @@ def POIJ(L, D, FG):
         A1 = torch.where(shrink_hi, A1, Y1)
     out = torch.where(F1 >= F2, A2, A1)
     out = torch.where(FG64 == 0.0, torch.zeros_like(out), out)
-    return out.to(FG.dtype)
+    return out.to(FG.device, FG.dtype)
 
 
 # def AIJL(Z1,Z2,N1,N2,L):

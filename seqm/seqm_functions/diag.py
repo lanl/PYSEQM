@@ -48,6 +48,50 @@ def zero_padding_eigenvalues(e, norb):
     )
 
 
+BUCKET_RATIO = 1.25  # molecules share a bucket if within this size factor of its largest
+BUCKET_MIN_SIZE = 48  # smaller matrices are launch-bound: padding them is cheaper than another call
+
+
+def _size_buckets(sizes):
+    """Group molecule indices by size so padding to a bucket's largest adds at most ~BUCKET_RATIO**3 work."""
+    order = sorted(range(len(sizes)), key=lambda i: -sizes[i])
+    buckets, top = [], None
+    for i in order:
+        eff = max(sizes[i], BUCKET_MIN_SIZE)
+        if top is None or eff * BUCKET_RATIO < top:
+            buckets.append([])
+            top = eff
+        buckets[-1].append(i)
+    return buckets
+
+
+def _bucketed_eigh(x0, norb, sym_eigh):
+    """Batched ``eigh`` of packed matrices ``x0`` (B, n, n) with ``norb`` physical orbitals each.
+
+    Molecules of very different size are diagonalized in size buckets instead of all padded to the largest.
+    """
+    size = x0.shape[1]
+    if isinstance(norb, int):
+        return sym_eigh(x0)
+    sizes = norb.tolist()
+    if min(sizes) == size:  # nothing is padded
+        return sym_eigh(x0)
+    buckets = _size_buckets(sizes)
+    if len(buckets) == 1:
+        return sym_eigh(shift_padding_orbitals(x0, norb))
+
+    e = x0.new_zeros(x0.shape[:2])
+    v = torch.eye(size, dtype=x0.dtype, device=x0.device).expand(x0.shape).clone()
+    for ids in buckets:
+        m = max(sizes[i] for i in ids)
+        idx = torch.tensor(ids, device=x0.device)
+        xb = shift_padding_orbitals(x0[idx, :m, :m], norb[idx])
+        eb, vb = sym_eigh(xb)
+        e[idx, :m] = eb
+        v[idx, :m, :m] = vb
+    return e, v
+
+
 def _occupied_density(e, v, nocc):
     if isinstance(nocc, int):
         if CHECK_DEGENERACY:
@@ -120,9 +164,9 @@ def _sym_eig_trunc(x, counts, nocc, eig_only):
     nSuperHeavy, nHeavy, nH = counts
     norb = 4 * nHeavy + nH + (0 if nSuperHeavy is None else 9 * nSuperHeavy)
 
-    x0 = shift_padding_orbitals(_pack_orbitals(x, counts), norb)
+    x0 = _pack_orbitals(x, counts)
     try:
-        e0, v = sym_eigh(x0)
+        e0, v = _bucketed_eigh(x0, norb, sym_eigh)
     except RuntimeError as err:
         if torch.isnan(x0).any():
             raise RuntimeError("sym_eigh failed with NaN in input matrix") from err
