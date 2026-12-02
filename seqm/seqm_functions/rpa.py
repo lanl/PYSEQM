@@ -48,7 +48,7 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
     ea_ei = e_mo[:, nocc:norb].unsqueeze(1) - e_mo[:, :nocc].unsqueeze(2)
     approxH = ea_ei.view(-1, nov)
 
-    maxSubspacesize = getMaxSubspacesize(dtype, device, nov, nroots, num_big_matrices=3)
+    maxSubspacesize = getMaxSubspacesize(dtype, device, nov, nroots, nmol=nmol, num_big_matrices=3)
 
     V = torch.zeros(nmol, maxSubspacesize, nov, device=device, dtype=dtype)
     AV = torch.empty_like(V)
@@ -225,7 +225,7 @@ def make_sqrt_mat(H):
 
 
 def rpa_subspace_eig(ApB, AmB, nroots, zero_pad, e_val_n, done):
-    AmB_sqrt, AmB_evec, AmB_eval = make_sqrt_mat(AmB[~done])
+    AmB_sqrt, _, _ = make_sqrt_mat(AmB[~done])
     H = AmB_sqrt @ ApB[~done] @ AmB_sqrt
     r_eval, r_evec = torch.linalg.eigh(H)  # find the eigenvalues and the eigenvectors
 

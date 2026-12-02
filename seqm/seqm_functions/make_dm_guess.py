@@ -6,12 +6,12 @@ from seqm.basics import Pack_Parameters
 from .build_two_elec_one_center_int_D import calc_integral
 from .diag import (
     DEGEN_EIGENSOLVER,
-    _apply_padding_eigen_shifts,
-    _zero_padding_eigenvalues,
     construct_P,
     degen_symeig,
     pytorch_symeig,
-)  # sym_eig_trunc, sym_eig_trunc1, pseudo_diag
+    shift_padding_orbitals,
+    zero_padding_eigenvalues,
+)
 from .fock_u_batch import fock_u_batch
 from .hcore import hcore
 from .omx_utils import get_orbital_zetas
@@ -130,7 +130,7 @@ def make_dm_guess(
         x0 = pack(x, nheavyatom, nH)
 
     norb = nheavyatom * 4 + nH + 9 * nsuper
-    has_padding = _apply_padding_eigen_shifts(x0, norb)
+    x0 = shift_padding_orbitals(x0, norb)
     try:
         e0, v = sym_eigh(x0)
     except Exception:
@@ -140,7 +140,7 @@ def make_dm_guess(
 
     e = x.new_zeros(x0.shape[0], x.shape[-1])
     e[..., : x0.shape[1]] = e0
-    e = _zero_padding_eigenvalues(e, norb, has_padding).reshape(x_orig_shape[:3])
+    e = zero_padding_eigenvalues(e, norb).reshape(x_orig_shape[:3])
     v = v.reshape(x_orig_shape[0], 2, v.shape[1], v.shape[2])
 
     homo_idx = (molecule.nocc[:, :1, None] - 1).expand(-1, v.shape[-1], -1)

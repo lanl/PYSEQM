@@ -516,30 +516,6 @@ def _makeA_pi_batched_kernel(
     return F.reshape(nmol * nroots, 4 * molsize, 4 * molsize)
 
 
-def makeA_pi_symm_batch(mol, P0, w, parameters=None):
-    molsize = int(mol.molsize)
-    nmol = int(mol.nmol)
-    npairs_per_mol = (molsize * (molsize - 1)) // 2
-
-    params = mol.parameters if parameters is None else parameters
-    return _makeA_pi_symm_batch_impl(
-        P0,
-        w,
-        mol.mask[:npairs_per_mol],
-        mol.maskd[:molsize],
-        mol.mask_l[:npairs_per_mol],
-        mol.idxi[:npairs_per_mol],
-        mol.idxj[:npairs_per_mol],
-        params["g_ss"].view(nmol, -1),
-        params["g_sp"].view(nmol, -1),
-        params["g_pp"].view(nmol, -1),
-        params["g_p2"].view(nmol, -1),
-        params["h_sp"].view(nmol, -1),
-        molsize,
-        nmol,
-    )
-
-
 def _exchange_w16(w, ind):
     """``W16[p, 4*s+S, 4*i+j] = w[p, ind[i, s], ind[j, S]]``: the exchange per pair is a 16-vector times this."""
     n, p = w.shape[:2]
@@ -557,88 +533,6 @@ def _contract_exchange_4x4(P, w, ind, out, w16=None):
     y = torch.bmm(x, w16).mul_(-0.5)
     out.copy_(y.reshape(nmol, npairs, nroots, 4, 4).permute(0, 2, 1, 3, 4))
     return out
-
-
-def _makeA_pi_symm_batch_impl(
-    P0, w, mask, maskd, mask_l, idxi, idxj, gss, gsp, gpp, gp2, hsp, molsize: int, nmol: int
-):
-    nnewRoots = P0.shape[1]
-    dtype = P0.dtype
-    device = P0.device
-
-    P0_blocks = P0.reshape(nmol, nnewRoots, molsize, 4, molsize, 4).transpose(3, 4)
-    P = 0.5 * (P0_blocks + P0_blocks.transpose(2, 3).transpose(4, 5))
-    P = P.reshape(nmol, nnewRoots, molsize * molsize, 4, 4)
-    del P0_blocks
-    F = torch.zeros_like(P)
-    # print_memory_usage("After P_symm, and Fock_symm")
-
-    # Calculate Coulomb contribution J
-    tri_i, tri_j, weight, ind = _rcis_constant_tensors(dtype, device)
-
-    grad_enabled = torch.is_grad_enabled()
-
-    Fdiag = torch.zeros(nmol, nnewRoots, maskd.shape[0], 4, 4, dtype=dtype, device=device)
-
-    PA = P[:, :, maskd[idxi]][..., tri_i, tri_j] * weight
-    sumA = torch.zeros(nmol, nnewRoots, w.shape[1], 4, 4, dtype=dtype, device=device)
-    sumA[..., tri_i, tri_j] = torch.einsum("nrps,npsS->nrpS", PA, w)
-    del PA
-    Fdiag.index_add_(2, idxj, sumA)
-
-    if grad_enabled:
-        sum_shape = sumA.shape
-        del sumA
-        sumB = torch.zeros(sum_shape, dtype=dtype, device=device)
-    else:
-        sumB = sumA
-        sumB.zero_()
-
-    PB = P[:, :, maskd[idxj]][..., tri_i, tri_j] * weight
-    sumB[..., tri_i, tri_j] = torch.einsum("nrpS,npsS->nrps", PB, w)
-    del PB
-    Fdiag.index_add_(2, idxi, sumB)
-
-    if grad_enabled:
-        sum_shape = sumB.shape
-        del sumB
-        sumK = torch.empty(sum_shape, dtype=dtype, device=device)
-    else:
-        sumK = sumB
-    Pp = P[:, :, mask]
-    _contract_exchange_4x4(Pp, w, ind, sumK)
-    F[:, :, mask] = sumK
-    F[:, :, mask_l] = sumK.transpose(3, 4)
-    del Pp
-
-    Pdiag = P[:, :, maskd]
-    Pptot_diag = Pdiag[..., 1, 1] + Pdiag[..., 2, 2] + Pdiag[..., 3, 3]
-
-    del sumK
-
-    Fdiag[..., 0, 0] += 0.5 * Pdiag[..., 0, 0] * gss.unsqueeze(1) + Pptot_diag * (gsp - 0.5 * hsp).unsqueeze(
-        1
-    )
-    for i in range(1, 4):
-        # (p,p)
-        Fdiag[..., i, i] += (
-            Pdiag[..., 0, 0] * (gsp - 0.5 * hsp).unsqueeze(1)
-            + 0.5 * Pdiag[..., i, i] * gpp.unsqueeze(1)
-            + (Pptot_diag - Pdiag[..., i, i]) * (1.25 * gp2 - 0.25 * gpp).unsqueeze(1)
-        )
-        # (s,p) = (p,s) upper triangle
-        Fdiag[..., 0, i] += Pdiag[..., 0, i] * (1.5 * hsp - 0.5 * gsp).unsqueeze(1)
-    # (p,p*)
-    for i, j in [(1, 2), (1, 3), (2, 3)]:
-        Fdiag[..., i, j] += Pdiag[..., i, j] * (0.75 * gpp - 1.25 * gp2).unsqueeze(1)
-    del Pdiag, Pptot_diag
-
-    Fdiag.add_(Fdiag.triu(1).transpose(3, 4))
-    F[:, :, maskd] = Fdiag
-    # F[:,:,maskd] += F2e1c
-    # F[:,:,maskd] += F[:,:,maskd].triu(1).transpose(3,4)
-
-    return F
 
 
 def get_subspace_eig_batched(H, nroots, vend, e_val_n, done, nonorthogonal):

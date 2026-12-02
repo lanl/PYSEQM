@@ -23,81 +23,6 @@ def dd_qq(qn, zs, zp):
     return dd, qq
 
 
-def dd_qqdorbitals(qn, qd, Z, zs, zp, zd):
-    """
-    qn: pricipal quantum number for valence shell, shape (n_atoms,)
-    zs : zeta_s, shape (n_atoms,)
-    zp : zeta_p, shape (n_atoms,)
-    return dd, qq
-      dd: dipole charge separation
-      qq: qutrupole charge separation
-    """
-    qnfactorial = torch.zeros_like(qn)
-    qnfactorial1 = torch.zeros_like(qn)
-    qnfactorial2 = torch.zeros_like(qn)
-
-    qndfactorial = torch.zeros_like(qd)
-    qndfactorial1 = torch.zeros_like(qd)
-    qndfactorial2 = torch.zeros_like(qd)
-
-    qnddfactorial2 = torch.zeros_like(qd)
-    i = 0
-    for k in qn:
-        qnfactorial[i] = math.factorial(2 * k)
-        qnfactorial1[i] = math.factorial(k + k + 1)
-        qnfactorial2[i] = math.factorial(k + k + 2)
-
-        qndfactorial[i] = math.factorial(2 * qd[i])
-        qndfactorial1[i] = math.factorial(k + qd[i] + 1)
-        qndfactorial2[i] = math.factorial(k + qd[i] + 2)
-
-        qnddfactorial2[i] = math.factorial(qd[i] + qd[i] + 2)
-
-        i = 1 + i
-    qq = (
-        math.sqrt(1 / 3)
-        * qnfactorial1
-        * (1 / (torch.sqrt(qnfactorial * qnfactorial)))
-        * torch.pow((2 * zs), (qn + 1 / 2))
-        * torch.pow((2 * zp), (qn + 1 / 2))
-        * torch.pow((zs + zp), (-qn - qn - 2))
-    )
-    dd = math.sqrt(1 / 5) * torch.sqrt(
-        qnfactorial2
-        * 1
-        / (torch.sqrt(qnfactorial * qnfactorial))
-        * torch.pow((2 * zp), (qn + 1 / 2))
-        * torch.pow((2 * zp), (qn + 1 / 2))
-        * torch.pow((zp + zp), (-qn - qn - 3))
-    )
-    dorbdorb = math.sqrt(1 / 7) * torch.sqrt(
-        qnddfactorial2
-        * 1
-        / (torch.sqrt(qndfactorial * qndfactorial))
-        * torch.pow((2 * zd), (qd + 1 / 2))
-        * torch.pow((2 * zd), (qd + 1 / 2))
-        * torch.pow((zd + zd), (-qd - qd - 3))
-    )
-    dorbsorb = math.sqrt(math.sqrt(1 / 15)) * torch.sqrt(
-        qndfactorial2
-        * 1
-        / (torch.sqrt(qndfactorial * qnfactorial))
-        * torch.pow((2 * zd), (qd + 1 / 2))
-        * torch.pow((2 * zs), (qn + 1 / 2))
-        * torch.pow((zs + zd), (-qn - qd - 3))
-    )
-    dorbporb = (
-        math.sqrt(1 / 5)
-        * qndfactorial1
-        * (1 / (torch.sqrt(qnfactorial * qndfactorial)))
-        * torch.pow((2 * zp), (qn + 1 / 2))
-        * torch.pow((2 * zd), (qd + 1 / 2))
-        * torch.pow((zp + zd), (-qd - qn - 2))
-    )
-
-    return dd, qq, dorbporb, dorbsorb, dorbdorb
-
-
 class additive_term_rho1(torch.autograd.Function):
     """
     additive term rho1, rho1 = 1.0/(2*ad) : ad or add(,2) or d in mopac calpar.f
@@ -276,83 +201,47 @@ class additive_term_rho2(torch.autograd.Function):
         return (dhpp_ev, dD2)
 
 
+# golden-section steps to shrink the bracket [0.1, 5] below 1e-8 (it shrinks by 0.618 every step)
+_POIJ_NITER = 42
+
+
 def POIJ(L, D, FG):
+    """Additive term rho_L that reproduces the integral ``FG`` at charge separation ``D``.
+
+    L=0 is closed form; L=1, 2 minimise (model - FG)**2 over rho in [0.1, 5] by golden-section search.
+    """
     if L == 0:
-        POIJ = 0.5 * ev / FG
-        return POIJ
-    ### HIGHER TERMS.
-    DSQ = D * D
-    EV4 = ev * 0.25
-    EV8 = ev / 8.0000
-    A1 = 0.1000
-    A2 = 5.000
-    G1 = 0.3820
-    G2 = 0.6180
-    I = 0
-    F1 = 0
-    F2 = 0
-    k = 0
-    #      DELTA = torch.zeros_like(FG)
-    POIJ = torch.zeros_like(FG)
-    for i in FG:
-        I = 0
-        A1 = 0.1000
-        A2 = 5.000
-        G1 = 0.3820
-        G2 = 0.6180
-        F1 = 0
-        F2 = 0
-        dsq = float(DSQ[k])
-        fg = float(FG[k])
+        return 0.5 * ev / FG
+    FG64 = FG.detach().to(torch.float64)
+    DSQ = torch.as_tensor(D, dtype=torch.float64, device=FG.device).detach() ** 2
+    DSQ = DSQ.expand_as(FG64)
 
-        while I < 100:
-            DELTA = A2 - A1
-            if DELTA < 10**-8:
-                if F1 >= F2:
-                    POIJtmp = A2
-                else:
-                    POIJtmp = A1
-                break
+    if L == 1:
+        scale = ev * 0.25
 
-            Y1 = A1 + DELTA * G1
-            Y2 = A1 + DELTA * G2
-            if L == 1:
-                F1 = (EV4 * (1.0000 / Y1 - 1.0000 / math.sqrt(Y1**2 + dsq)) - fg) ** 2
-                F2 = (EV4 * (1.0000 / Y2 - 1.0000 / math.sqrt(Y2**2 + dsq)) - fg) ** 2
-            else:
-                F1 = (
-                    EV8
-                    * (
-                        1.0000 / Y1
-                        - 2.00000 / math.sqrt(Y1**2 + dsq * 0.50000)
-                        + 1.00000 / math.sqrt(Y1**2 + dsq)
-                    )
-                    - fg
-                ) ** 2
-                F2 = (
-                    EV8
-                    * (
-                        1.0000 / Y2
-                        - 2.0000 / math.sqrt(Y2**2 + dsq * 0.50000)
-                        + 1.0000 / math.sqrt(Y2**2 + dsq)
-                    )
-                    - fg
-                ) ** 2
-            if F1 < F2:
-                A2 = Y2
-            else:
-                A1 = Y1
-            I = I + 1
-        if F1 >= F2:
-            POIJtmp = A2
-        else:
-            POIJtmp = A1
-        if i == 0.000:
-            POIJtmp = 0
-        POIJ[k] = POIJtmp
-        k = k + 1
+        def model(y):
+            return scale * (1.0 / y - torch.rsqrt(y * y + DSQ))
+    else:
+        scale = ev / 8.0
 
-    return POIJ
+        def model(y):
+            return scale * (1.0 / y - 2.0 * torch.rsqrt(y * y + 0.5 * DSQ) + torch.rsqrt(y * y + DSQ))
+
+    G1, G2 = 0.3820, 0.6180
+    A1 = torch.full_like(FG64, 0.1)
+    A2 = torch.full_like(FG64, 5.0)
+    for _ in range(_POIJ_NITER):
+        delta = A2 - A1
+        Y1 = A1 + delta * G1
+        Y2 = A1 + delta * G2
+        F1 = (model(Y1) - FG64) ** 2
+        F2 = (model(Y2) - FG64) ** 2
+        shrink_hi = F1 < F2
+        A2 = torch.where(shrink_hi, Y2, A2)
+        A1 = torch.where(shrink_hi, A1, Y1)
+    out = torch.where(F1 >= F2, A2, A1)
+    out = torch.where(FG64 == 0.0, torch.zeros_like(out), out)
+    return out.to(FG.dtype)
 
 
 # def AIJL(Z1,Z2,N1,N2,L):

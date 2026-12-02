@@ -186,11 +186,6 @@ class EnergyXL(torch.nn.Module):
         )
 
         if "max_rank" in xl_bomd_params:  # Krylov
-            if "scf_backward" in self.seqm_parameters:
-                self.scf_backward = self.seqm_parameters["scf_backward"]
-            else:
-                self.scf_backward = 0
-
             Temp = xl_bomd_params["T_el"]
             kB = 8.61739e-5  # eV/K, kB = 6.33366256e-6 Ry/K, kB = 3.166811429e-6 Ha/K, #kB = 3.166811429e-6 #Ha/K
             # with torch.no_grad():
@@ -198,13 +193,7 @@ class EnergyXL(torch.nn.Module):
                 self.excited_states is not None
             ):  # no grad tracking unless doing excited states
                 D, S_Ent, QQ, e, Fe_occ, mu0, Occ_mask = Fermi_Q(
-                    F,
-                    Temp,
-                    molecule.nocc,
-                    molecule.nHeavy,
-                    molecule.nHydro,
-                    kB,
-                    scf_backward=self.scf_backward,
+                    F, Temp, molecule.nocc, molecule.nHeavy, molecule.nHydro, kB
                 )  # Fermi operator expansion, eigenapirs [QQ,e], and entropy S_Ent
                 if self.excited_states:  # we are doing excited states MD, can't have fractional occupation
                     # Occ_mask: (nmols, norbs), nocc: (nmols,) integer tensor with 0 ≤ nocc[i] ≤ norbs

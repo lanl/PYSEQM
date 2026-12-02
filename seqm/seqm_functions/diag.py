@@ -1,10 +1,7 @@
 import torch
 
 from .pack import pack, unpack
-
-# this pseudo_diag is not efficient to be implemented in python
-# as it applies a series Jacobi transformation on eigenvectors (in place operations)
-# have to use python for loop
+from .packd import packd, unpackd
 
 CHECK_DEGENERACY = False
 # flag to control whether consider degeneracy when constructing the density matrix
@@ -22,44 +19,33 @@ PADDING_EIGENSHIFT_START_FACTOR = 1.0
 PADDING_EIGENSHIFT_INCREMENT = 0.005  # dx increment for eigenvalue shifts
 
 
-def _apply_padding_eigen_shifts(x0, norb):
-    """Move padded orbitals above the physical spectrum before diagonalization."""
+def shift_padding_orbitals(x0, norb):
+    """Return ``x0`` with the padded orbitals shifted above the physical spectrum so they cannot mix with it.
+
+    The padded block is zero, hence decoupled, so the (detached) shifts only place its eigenvalues.
+    """
     if isinstance(norb, int):
-        return False
-
-    nmol, size, _ = x0.shape
-    pnorb = size - norb
-    has_padding = pnorb > 0
-    if not has_padding.any():
-        return False
-
-    aii = x0.diagonal(dim1=1, dim2=2)
-    ri = torch.sum(torch.abs(x0), dim=2) - torch.abs(aii)
-    hN = torch.max(aii + ri, dim=1)[0]
-    dE = hN - torch.min(aii - ri, dim=1)[0]
-
-    max_padding = int(torch.max(pnorb).item())
-    shifts = torch.arange(
-        PADDING_EIGENSHIFT_START_FACTOR + PADDING_EIGENSHIFT_INCREMENT,
-        PADDING_EIGENSHIFT_START_FACTOR + (max_padding + 1) * PADDING_EIGENSHIFT_INCREMENT,
-        PADDING_EIGENSHIFT_INCREMENT,
-        dtype=x0.dtype,
-        device=x0.device,
-    )[:max_padding]
-    ind = torch.arange(size, dtype=torch.int64, device=x0.device)
-    for i in torch.nonzero(has_padding, as_tuple=False).flatten():
-        x0[i, ind[norb[i] :], ind[norb[i] :]] = shifts[: pnorb[i]] * dE[i] + hN[i]
-    return has_padding
+        return x0
+    size = x0.shape[1]
+    if bool((norb == size).all()):  # nothing is padded
+        return x0
+    with torch.no_grad():
+        a = x0.diagonal(dim1=1, dim2=2)
+        ri = torch.linalg.vector_norm(x0, ord=1, dim=2) - a.abs()
+        hN = (a + ri).max(dim=1)[0]
+        dE = hN - (a - ri).min(dim=1)[0]
+        k = torch.arange(size, device=x0.device)[None, :] - norb[:, None]  # index among the padded orbitals
+        factor = PADDING_EIGENSHIFT_START_FACTOR + (k + 1).clamp_min(0) * PADDING_EIGENSHIFT_INCREMENT
+        shift = (factor.to(x0.dtype) * dE[:, None] + hN[:, None]) * (k >= 0)
+    return torch.diagonal_scatter(x0, x0.diagonal(dim1=1, dim2=2) + shift, dim1=1, dim2=2)
 
 
-def _zero_padding_eigenvalues(e, norb, has_padding):
-    if has_padding is False:
+def zero_padding_eigenvalues(e, norb):
+    if isinstance(norb, int):
         return e
-    if has_padding.any():
-        size = e.shape[-1]
-        for i in torch.nonzero(has_padding, as_tuple=False).flatten():
-            e[i, norb[i] : size] = 0.0
-    return e
+    return torch.where(
+        torch.arange(e.shape[-1], device=e.device)[None, :] < norb[:, None], e, torch.zeros_like(e)
+    )
 
 
 def _occupied_density(e, v, nocc):
@@ -77,69 +63,6 @@ def _occupied_density(e, v, nocc):
     return 2.0 * torch.stack(
         list(map(lambda a, n: torch.matmul(a[:, :n], a[:, :n].transpose(0, 1)), v, nocc))
     )
-
-
-def pseudo_diag(x, C, E, nheavyatom, nH, nocc):
-    # x single Fock matrix
-    # here x has padding 0, but is symmetric, i.e. lower and upper trianlge parts are filled
-    # C eigenvectors from previous iteration
-    # C is from symeig of x0, see sym_eig_trunc, C[:,i] is eigenvectors i
-    # E eigenvalues with shape x.shape[0]
-    """
-    norbs = nheavyatom*4 + nH
-    F=torch.zeros((norbs, norbs),dtype=dtype,device=device)
-
-    nho = nheavyatom*4
-    F[:nho,:nho]=x[:nho,:nho]
-    F[:nho, nho:(nho+nH)] = x[:nho,nho:(nho+4*nH):4]
-    F[nho:(nho+nH),nho:(nho+nH)] = x[nho:(nho+4*nH):4,nho:(nho+4*nH):4]
-    F[nho:(nho+nH), :nho] = x[nho:(nho+4*nH):4,:nho]
-    """
-    F = pack(x, nheavyatom, nH)
-    # Fov = C_o^T * F * C_v
-    if nocc > norbs / 2.0:  # noqa: F821
-        Fov = torch.matmul(C[:, :nocc].T, torch.matmul(F, C[:, nocc:]))
-    else:
-        Fov = torch.matmul(torch.matmul(C[:, :nocc].T, F), C[:, nocc:])
-    D = E[:nocc].unsqueeze(1) - E[nocc:norbs].unsqueeze(0)  # noqa: F821
-    Cr = C.clone()
-
-    tmp = -torch.sqrt(4.0 * Fov**2 + D**2)
-    alp = torch.sqrt(0.5 * (1.0 + D / tmp))
-    bet = -torch.sqrt(1.0 - alp**2) * Fov.sign()
-    # these two criterias are taken from mopac7 diag.f
-    tiny = 0.05 * torch.max(torch.abs(Fov))
-    # bigeps = 1.4901161193847656e-7
-    bigeps = 1.49e-7
-    cond = (Fov >= tiny) * (torch.abs(Fov / D) >= bigeps)
-
-    for i in range(Norbs - Nocc):  # virtual orbs # noqa: F821
-        for j in range(Nocc):  # occupied orbs # noqa: F821
-            if cond[j, i]:
-                A = Cr[:, j]
-                B = Cr[:, i]
-                Cr[:, j] = alp[j, i] * A + bet[j, i] * B
-                Cr[:, i] = alp[j, i] * B - bet[j, i] * A
-
-    # each column of v is a eigenvectors
-    # P_alpha_beta = 2.0 * |sum_i c_{i,alpha}*c_{i,beta}, i \in occupied MO
-    # v : v_{alpha,i}
-    # 2.0*v_{alpha,i,1}*v_{1,i,beta}
-    t = 2.0 * torch.matmul(Cr[:, :nocc], Cr[:, :nocc].transpose(0, 1))
-    """
-    P =  torch.zeros_like(x)
-    P[:nho,:nho] = t[:nho,:nho]
-    P[:nho,nho:(nho+4*nH):4] = t[:nho, nho:(nho+nH)]
-    P[nho:(nho+4*nH):4,nho:(nho+4*nH):4] = t[nho:(nho+nH),nho:(nho+nH)]
-    #in pulay, the lower triangle part is also needed
-    P[nho:(nho+4*nH):4,:nho] = t[nho:(nho+nH), :nho]
-    """
-    P = unpack(t, nheavyatom, nH, x.shape)
-
-    if eigenvectors:  # noqa: F821
-        return P, v  # noqa: F821
-    else:
-        return P
 
 
 def construct_P(e, v, nocc):
@@ -164,161 +87,72 @@ def construct_P(e, v, nocc):
     return t
 
 
-def sym_eig_trunc(x, nheavyatom, nH, nocc, eig_only=False):
-    """
-    Perform eigendecomposition of symmetric Fock matrices
-    with padding-aware handling.
+def _pack_orbitals(x, counts):
+    nSuperHeavy, nHeavy, nH = counts
+    return pack(x, nHeavy, nH) if nSuperHeavy is None else packd(x, nSuperHeavy, nHeavy, nH)
+
+
+def _unpack_orbitals(t, counts, size):
+    nSuperHeavy, nHeavy, nH = counts
+    return unpack(t, nHeavy, nH, size) if nSuperHeavy is None else unpackd(t, nSuperHeavy, nHeavy, nH, size)
+
+
+def _sym_eig_trunc(x, counts, nocc, eig_only):
+    """Diagonalize Fock matrices x: (N, N), (B, N, N), or unrestricted (B, 2, N, N).
+
+    ``counts = (nSuperHeavy | None, nHeavy, nH)``. Returns ``(e, v)`` if ``eig_only`` else ``(e, P, v)``,
+    differentiable (to second order) through the eigensolver.
     """
     sym_eigh = degen_symeig.apply if DEGEN_EIGENSOLVER else pytorch_symeig
-    dtype = x.dtype
-    device = x.device
-    if x.dim() == 2:  # Simple case: single (N, N) matrix without batch
-        e0, v = sym_eigh(pack(x, nheavyatom, nH))
-        e = torch.zeros((x.shape[0]), dtype=dtype, device=device)
-        e[: (nheavyatom * 4 + nH)] = e0
-    elif x.dim() == 4:  # Batched case for unrestricted calculations: shape (B, 2, N, N)
-        nheavyatom = nheavyatom.repeat_interleave(2)
-        nH = nH.repeat_interleave(2)
-        nocc = nocc.flatten()
-        x_orig_shape = x.size()
-        x0 = pack(x, nheavyatom, nH)
-
-        size = x0.shape[1]
-        norb = nheavyatom * 4 + nH
-        has_padding = _apply_padding_eigen_shifts(x0, norb)
-        try:
-            e0, v = sym_eigh(x0)
-        except RuntimeError as e:
-            if torch.isnan(x0).any():
-                raise RuntimeError("sym_eigh failed with NaN in input matrix") from e
-            else:
-                raise RuntimeError(f"sym_eigh failed: {e}") from e
-        nmol = x0.shape[0]
-        e = torch.zeros((nmol, x.shape[-1]), dtype=dtype, device=device)
-        e[..., :size] = e0
-        e = _zero_padding_eigenvalues(e, norb, has_padding)
-    else:  # Batched, restricted: (B, N, N), similar to above but without spin channels
-        # Add large diagonal shifts to padded orbital blocks to prevent them
-        # from interfering with physical eigenvalues during eigendecomposition.
-
-        x0 = pack(x, nheavyatom, nH)
-
-        size = x0.shape[1]
-        norb = nheavyatom * 4 + nH
-        has_padding = _apply_padding_eigen_shifts(x0, norb)
-        try:
-            e0, v = sym_eigh(x0)
-        except RuntimeError as e:
-            if torch.isnan(x0).any():
-                raise RuntimeError(f"sym_eigh failed with NaN in input: {e}") from e
-            else:
-                raise RuntimeError(f"sym_eigh failed: {e}") from e
-        nmol = x0.shape[0]
-        e = torch.zeros((nmol, x.shape[-1]), dtype=dtype, device=device)
-        e[..., :size] = e0
-        e = _zero_padding_eigenvalues(e, norb, has_padding)
-
-    if eig_only:
-        if x.dim() == 4:
-            e = e.reshape(x_orig_shape[0:3])
-            v = v.reshape(int(v.shape[0] / 2), 2, v.shape[1], v.shape[2])
-        return e, v
-
-    # each column of v is a eigenvectors
-    # P_alpha_beta = 2.0 * |sum_i c_{i,alpha}*c_{i,beta}, i \in occupied MO
-    if x.dim() == 2:
-        if CHECK_DEGENERACY:
-            t = construct_P(e, v, nocc)
-        else:
-            t = 2.0 * torch.matmul(v[:, :nocc], v[:, :nocc].transpose(0, 1))
-    else:
-        """
-        t = torch.zeros_like(v)
-        for i in range(v.shape[0]):
-            t[i] = torch.matmul(v[i,:,:nocc[i]], v[i, :,:nocc[i]].transpose(0,1))
-
-        t*=2.0
-        """
-        t = _occupied_density(e, v, nocc)
-
-    P = unpack(t, nheavyatom, nH, x.shape[-1])
-
-    if x.dim() == 4:
-        e = e.reshape(x_orig_shape[0:3])
-        v = v.reshape(int(v.shape[0] / 2), 2, v.shape[1], v.shape[2])
-        P = P.reshape(x_orig_shape)
-
-    return e, P, v
-
-
-def sym_eig_trunc1(x, nheavyatom, nH, nocc, eig_only=False):
-    sym_eigh = degen_symeig.apply if DEGEN_EIGENSOLVER else pytorch_symeig
-    dtype = x.dtype
-    device = x.device
 
     if x.dim() == 2:
-        print("diag: DOING 2")
-        e0, V = sym_eigh(pack(x, nheavyatom, nH))
-        e = torch.zeros((x.shape[0]), dtype=dtype, device=device)
-        e[: (nheavyatom * 4 + nH)] = e0
-    elif x.dim() == 4:  # need to add large diagonal values to replace 0 padding
-        # Gershgorin circle theorem estimate upper bounds of eigenvalues
-        nheavyatom = nheavyatom.repeat_interleave(2)
-        nH = nH.repeat_interleave(2)
+        e0, v = sym_eigh(_pack_orbitals(x, counts))
+        e = torch.nn.functional.pad(e0, (0, x.shape[0] - e0.shape[0]))
+        if eig_only:
+            return e, v
+        t = construct_P(e, v, nocc) if CHECK_DEGENERACY else 2.0 * v[:, :nocc] @ v[:, :nocc].transpose(0, 1)
+        return e, _unpack_orbitals(t, counts, x.shape[-1]), v
+
+    unrestricted = x.dim() == 4
+    if unrestricted:  # (alpha, beta) are diagonalized as 2B matrices
+        counts = tuple(None if c is None else c.repeat_interleave(2) for c in counts)
         nocc = nocc.flatten()
-        x_orig_shape = x.size()
-        x = x.flatten(start_dim=0, end_dim=1)
+    nSuperHeavy, nHeavy, nH = counts
+    norb = 4 * nHeavy + nH + (0 if nSuperHeavy is None else 9 * nSuperHeavy)
 
-        ######################################################################################
-        ######################################################################################
-        e0, v0 = list(zip(*list(map(lambda a, b, c: sym_eigh(pack(a, b, c)), x, nheavyatom, nH))))
-        ######################################################################################
-        ######################################################################################
+    x0 = shift_padding_orbitals(_pack_orbitals(x, counts), norb)
+    try:
+        e0, v = sym_eigh(x0)
+    except RuntimeError as err:
+        if torch.isnan(x0).any():
+            raise RuntimeError("sym_eigh failed with NaN in input matrix") from err
+        raise RuntimeError(f"sym_eigh failed: {err}") from err
+    e = zero_padding_eigenvalues(torch.nn.functional.pad(e0, (0, x.shape[-1] - e0.shape[-1])), norb)
 
-        if CHECK_DEGENERACY:
-            P0 = list(map(lambda e, v, nc: construct_P(e, v, nc), e0, v0, nocc))
-        else:
-            P0 = list(map(lambda v, nc: 2.0 * torch.matmul(v[:, :nc], v[:, :nc].transpose(0, 1)), v0, nocc))
-        nmol = x.shape[0]
-        norb = nheavyatom * 4 + nH
-        e = torch.zeros(x.shape[:2], dtype=dtype, device=device)
-        P = torch.zeros_like(x)
-        for i in range(nmol):
-            e[i, : norb[i]] = e0[i]
-            P[i] = unpack(P0[i], nheavyatom[i], nH[i], x.shape[-1])
+    P = None if eig_only else _unpack_orbitals(_occupied_density(e, v, nocc), counts, x.shape[-1])
+    if unrestricted:
+        e = e.reshape(x.shape[:3])
+        v = v.reshape(x.shape[0], 2, v.shape[1], v.shape[2])
+        P = None if P is None else P.reshape(x.shape)
+    return (e, v) if eig_only else (e, P, v)
 
-        e = e.reshape(x_orig_shape[0:3])
-        v0 = tuple(map(lambda a, b: torch.stack((a, b), dim=0), v0[::2], v0[1::2]))
-        V = v0
-        P = P.reshape(x_orig_shape)
-    else:  # need to add large diagonal values to replace 0 padding
-        # Gershgorin circle theorem estimate upper bounds of eigenvalues
 
-        e0, v0 = list(zip(*list(map(lambda a, b, c: sym_eigh(pack(a, b, c)), x, nheavyatom, nH))))
-        if CHECK_DEGENERACY:
-            P0 = list(map(lambda e, v, nc: construct_P(e, v, nc), e0, v0, nocc))
-        else:
-            P0 = list(map(lambda v, nc: 2.0 * torch.matmul(v[:, :nc], v[:, :nc].transpose(0, 1)), v0, nocc))
-        nmol = x.shape[0]
-        norb = nheavyatom * 4 + nH
-        e = torch.zeros(x.shape[:2], dtype=dtype, device=device)
-        P = torch.zeros_like(x)
-        for i in range(nmol):
-            e[i, : norb[i]] = e0[i]
-            P[i] = unpack(P0[i], nheavyatom[i], nH[i], x.shape[-1])
+def sym_eig_trunc(x, nheavyatom, nH, nocc, eig_only=False, nSuperHeavy=None):
+    """
+    Eigendecomposition of symmetric Fock matrices with padding-aware handling.
 
-        norb = nheavyatom * 4 + nH
-        nmax = int(torch.max(norb))  # the largest “norb[i]” over all molecules
-        V = torch.zeros((nmol, nmax, nmax), dtype=dtype, device=device)
-
-        for i in range(nmol):
-            V[i, : norb[i], : norb[i]] = v0[i]
-
-    if eig_only:
-        return e, V
-    # each column of v is a eigenvectors
-    # P_alpha_beta = 2.0 * |sum_i c_{i,alpha}*c_{i,beta}, i \in occupied MO
-    return e, P, V
+    Input:
+    x: Fock matrix, (N, N), (B, N, N) or unrestricted (B, 2, N, N)
+    nheavyatom: number of sp atoms
+    nH: number of s atoms (hydrogens)
+    nocc: number of occupied orbitals
+    nSuperHeavy: number of spd atoms; None (default) for the sp basis. Used by PM6 when d orbitals are present.
+    Output:
+    e: eigenvalues
+    P: density matrix (omitted if ``eig_only``)
+    v: eigenvectors
+    """
+    return _sym_eig_trunc(x, (nSuperHeavy, nheavyatom, nH), nocc, eig_only)
 
 
 def pytorch_symeig(A):

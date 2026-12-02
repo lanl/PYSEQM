@@ -1,11 +1,11 @@
 import torch
 
-from .diag import sym_eig_trunc, sym_eig_trunc1
+from .diag import sym_eig_trunc
 from .pack import unpack
 
 
 # @torch.jit.script
-def Fermi_Q(H0, T, Nocc, nHeavy, nHydro, kB, scf_backward):
+def Fermi_Q(H0, T, Nocc, nHeavy, nHydro, kB):
     """
     Fermi operator expansion, eigenapirs [QQ,e], and entropy S_Ent
     """
@@ -23,10 +23,7 @@ def Fermi_Q(H0, T, Nocc, nHeavy, nHydro, kB, scf_backward):
 
     device, dtype = H0.device, H0.dtype
 
-    if scf_backward >= 1:
-        e, QQ = sym_eig_trunc1(H0, nHeavy, nHydro, Nocc, eig_only=True)
-    else:
-        e, QQ = sym_eig_trunc(H0, nHeavy, nHydro, Nocc, eig_only=True)
+    e, QQ = sym_eig_trunc(H0, nHeavy, nHydro, Nocc, eig_only=True)
 
     # [B, M] eigenvalues (trim to match eigenvectors count)
     n_states = QQ.shape[-1]

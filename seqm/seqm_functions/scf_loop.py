@@ -10,8 +10,7 @@ from seqm.seqm_functions.canon_dm_prt import Canon_DM_PRT
 
 from .build_two_elec_one_center_int_D import calc_integral
 from .constants import has_d_shell
-from .diag import sym_eig_trunc, sym_eig_trunc1
-from .diag_d import sym_eig_trunc1d, sym_eig_truncd
+from .diag import sym_eig_trunc
 from .energy import elec_energy
 from .fermi_q import Fermi_Q
 from .fock import TwoCenter, prepare_two_center
@@ -245,22 +244,20 @@ def make_density_builder(has_d, sp2, molsize, backward, scf_converger, openshell
 
     else:
         # diagonalization of symmetric Fock matrix
-        if has_d:
-            core_step = lambda F, nsh, nh, nhy, nOcc: sym_eig_truncd(F, nsh, nh, nhy, nOcc)[1]
+        if not has_d and scf_converger and "T_el" in scf_converger:
+            core_step = lambda F, nsh, nh, nhy, nOcc: Fermi_Q(F, scf_converger[3], nOcc, nh, nhy, 8.61739e-5)[
+                0
+            ]
         else:
-            if scf_converger and "T_el" in scf_converger:
-                core_step = lambda F, nsh, nh, nhy, nOcc: Fermi_Q(
-                    F, scf_converger[3], nOcc, nh, nhy, 8.61739e-5, False
-                )[0]
-            else:
-                core_step = lambda F, nsh, nh, nhy, nOcc: sym_eig_trunc(F, nh, nhy, nOcc)[1]
+            core_step = lambda F, nsh, nh, nhy, nOcc: sym_eig_trunc(
+                F, nh, nhy, nOcc, nSuperHeavy=nsh if has_d else None
+            )[1]
 
-    # 2) if backward, override core_step entirely
+    # 2) if backward, override core_step entirely: plain diagonalization, no SP2/Fermi smearing
     if backward:
-        if has_d:
-            core_step = lambda F, nsh, nh, nhy, nOcc: sym_eig_trunc1d(F, nsh, nh, nhy, nOcc)[1]
-        else:
-            core_step = lambda F, nsh, nh, nhy, nOcc: sym_eig_trunc1(F, nh, nhy, nOcc)[1]
+        core_step = lambda F, nsh, nh, nhy, nOcc: sym_eig_trunc(
+            F, nh, nhy, nOcc, nSuperHeavy=nsh if has_d else None
+        )[1]
 
     # 3)  Expose a single "inner" that always accepts the same 5 args
     single_counts = None
@@ -935,7 +932,7 @@ def scf_forward3(problem, P, configuration, backward=False, verbose=False):
 
     K0 = 1.0
     F = build_fock(problem, configuration, P)
-    D, S_Ent, QQ, e, Fe_occ, mu0, Occ_mask = Fermi_Q(F, Temp, nOccMO, nHeavy, nHydro, kB, scf_backward=0)
+    D, S_Ent, QQ, e, Fe_occ, mu0, Occ_mask = Fermi_Q(F, Temp, nOccMO, nHeavy, nHydro, kB)
     dDS = K0 * (D - P)
     dW = dDS
 
@@ -954,13 +951,7 @@ def scf_forward3(problem, P, configuration, backward=False, verbose=False):
                 mu0[notconverged],
                 Occ_mask[notconverged],
             ) = Fermi_Q(
-                F[notconverged],
-                Temp,
-                nOccMO[notconverged],
-                nHeavy[notconverged],
-                nHydro[notconverged],
-                kB,
-                scf_backward=0,
+                F[notconverged], Temp, nOccMO[notconverged], nHeavy[notconverged], nHydro[notconverged], kB
             )
 
             dDS = K0 * (D - P)
@@ -1100,10 +1091,8 @@ def _scf_density_map(P, problem, configuration):
     Change the density builder here for any finite-temperature SCF modes.
     """
     F = build_fock(problem, configuration, P)
-    if configuration.has_d:
-        out = sym_eig_trunc1d(F, problem.nSuperHeavy, problem.nHeavy, problem.nHydro, problem.nOccMO)[1]
-    else:
-        out = sym_eig_trunc1(F, problem.nHeavy, problem.nHydro, problem.nOccMO)[1]
+    nsh = problem.nSuperHeavy if configuration.has_d else None
+    out = sym_eig_trunc(F, problem.nHeavy, problem.nHydro, problem.nOccMO, nSuperHeavy=nsh)[1]
     return out / 2.0 if problem.unrestricted else out
 
 
@@ -1371,22 +1360,15 @@ def orbital_charges(problem, configuration, orbitals):
     return charge
 
 
-def final_orbital_analysis(problem, configuration, F, eig, scf_backward):
+def final_orbital_analysis(problem, configuration, F, eig):
     """Optionally diagonalize the converged Fock matrix and derive orbital charges."""
     if not eig:
         return None, None, None
 
-    if scf_backward >= 1:
-        eigensolver = sym_eig_trunc1d if configuration.has_d else sym_eig_trunc1
-    else:
-        eigensolver = sym_eig_truncd if configuration.has_d else sym_eig_trunc
-
-    if configuration.has_d:
-        eigenvalues, orbitals = eigensolver(
-            F, problem.nSuperHeavy, problem.nHeavy, problem.nHydro, problem.nOccMO, eig_only=True
-        )
-    else:
-        eigenvalues, orbitals = eigensolver(F, problem.nHeavy, problem.nHydro, problem.nOccMO, eig_only=True)
+    nsh = problem.nSuperHeavy if configuration.has_d else None
+    eigenvalues, orbitals = sym_eig_trunc(
+        F, problem.nHeavy, problem.nHydro, problem.nOccMO, eig_only=True, nSuperHeavy=nsh
+    )
     return eigenvalues, orbital_charges(problem, configuration, orbitals), orbitals
 
 
@@ -1585,5 +1567,5 @@ def scf_loop(
     F = build_fock(problem, configuration, Pconv)
 
     Hcore = reshape_Hcore(M, nmol, problem.molsize, configuration.has_d)
-    e, charge, v = final_orbital_analysis(problem, configuration, F, eig, scf_backward)
+    e, charge, v = final_orbital_analysis(problem, configuration, F, eig)
     return F, e, Pconv, Hcore, w, charge, rho0xi, rho0xj, riXH, ri, notconverged, v
