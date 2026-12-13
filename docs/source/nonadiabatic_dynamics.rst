@@ -163,10 +163,12 @@ Important FSSH inputs
   :math:`\tau_{ij} = \dot{R}\cdot d_{ij}` used in electronic propagation.
   Supported values are:
 
-  - ``'hamiltonian_fd'``: the default and recommended CIS option. It computes
-    the nonadiabatic coupling from finite differences of the Hamiltonian.
-  - ``'overlap'``: uses finite differences of state overlaps and should be
-    treated as a diagnostic option since the implementation is not verified.
+  - ``'overlap'``: the default. It uses finite differences of state overlaps
+     and falls back to
+    ``'hamiltonian_fd'`` for a step when the orbitals are not tracked reliably.
+  - ``'hamiltonian_fd'``: cheap finite differences of the Hamiltonian (CIS only) to estimate time-derivative couplings.
+    It omits the Z-vector orbital-response and mixed two-electron derivative terms, so its
+    couplings can differ from the full ``'nac_dot_v'`` ones.
   - ``'nac_dot_v'``: contracts precomputed NAC vectors with the nuclear
     velocities. This requires the full excited-state NAC set for the
     propagated manifold; when selected, PYSEQM requests those pairs
