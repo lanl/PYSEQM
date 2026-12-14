@@ -166,9 +166,10 @@ Important FSSH inputs
   - ``'overlap'``: the default. It uses finite differences of state overlaps
      and falls back to
     ``'hamiltonian_fd'`` for a step when the orbitals are not tracked reliably.
-  - ``'hamiltonian_fd'``: cheap finite differences of the Hamiltonian (CIS only) to estimate time-derivative couplings.
-    It omits the Z-vector orbital-response and mixed two-electron derivative terms, so its
-    couplings can differ from the full ``'nac_dot_v'`` ones.
+  - ``'hamiltonian_fd'``: CIS time-derivative couplings between all states. It differentiates the CIS operator, including the
+    orbital response, so it equals ``'nac_dot_v'`` up to the finite-difference step used for the integral
+    derivatives, at a cost nearly independent of the number of states. Energy gaps are clamped from below at 1e-5 eV (sign of ``J - I`` kept), because
+    pairs split by less than the Davidson tolerance allows are numerically one subspace.
   - ``'nac_dot_v'``: contracts precomputed NAC vectors with the nuclear
     velocities. This requires the full excited-state NAC set for the
     propagated manifold; when selected, PYSEQM requests those pairs
