@@ -1,6 +1,62 @@
-from typing import Callable, Optional
+"""Batched matrix-free Krylov solvers: preconditioned CG (SPD) and MINRES (symmetric indefinite).
+
+Both stop once ||r||_inf < tol * max(1, ||b||_inf) per example.  ``project``, if given, is applied to every
+preconditioned vector to keep the iterates in an invariant subspace (deflation).  With ``return_info=True``
+a solver returns ``(x, info)`` instead of raising.
+
+The solvers are not differentiable: backpropagating through an unrolled iterative solve is wasteful and
+only approximates the derivative of the solution, so differentiate implicitly instead.
+"""
+
+from typing import Callable, NamedTuple, Optional
 
 import torch
+
+
+class KrylovInfo(NamedTuple):
+    converged: torch.Tensor  # [B] bool
+    breakdown: torch.Tensor  # [B] bool
+
+
+class _NotDifferentiable(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, *inputs):
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        raise RuntimeError(
+            "Krylov solves are not differentiable; detach the inputs or add an implicit-differentiation backward."
+        )
+
+
+def _setup(b, M_diag, project):
+    dims = tuple(range(1, b.dim()))
+    shape = (b.shape[0],) + (1,) * (b.dim() - 1)
+    M_inv = None if M_diag is None else 1.0 / M_diag
+
+    def precondition(r):
+        z = r if M_inv is None else r * M_inv
+        return z if project is None else project(z)
+
+    return dims, shape, precondition
+
+
+def _finish(name, x, info, return_info, max_iter, inputs):
+    tracked = [t for t in inputs if t is not None and t.requires_grad]
+    if tracked and torch.is_grad_enabled():
+        x = _NotDifferentiable.apply(x, *tracked)
+    if return_info:
+        return x, info
+    if info.breakdown.any():
+        lanes = torch.nonzero(info.breakdown).squeeze(1).tolist()
+        raise RuntimeError(
+            f"{name} broke down (nonpositive curvature or non-SPD preconditioner) for examples {lanes}"
+        )
+    if not info.converged.all():
+        lanes = torch.nonzero(~info.converged).squeeze(1).tolist()
+        raise RuntimeError(f"{name} did not converge in {max_iter} steps for examples {lanes}")
+    return x
 
 
 def conjugate_gradient_batch(
@@ -10,97 +66,133 @@ def conjugate_gradient_batch(
     max_iter: int = 100,
     tol: float = 1e-6,
     x0: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+    project: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+    return_info: bool = False,
+):
+    """Batched preconditioned CG for SPD A, solving A(x) = b independently for each example on axis 0.
+
+    An example whose curvature p.Ap or r.M^-1 r is not positive is frozen and reported as a breakdown.
     """
-    Fully‐batched (Preconditioned) Conjugate Gradient over arbitrary residual dimensions.
-
-    Solves A(x) = b for each example in the batch.  If M_diag is given,
-    uses it as diagonal preconditioner; otherwise runs plain CG.
-
-    Args:
-        A (callable): maps x of shape [B, …] → A(x) (same shape).
-        b (Tensor): RHS of shape [B, D1, D2, …, Dk].
-        M_diag (Optional[Tensor]): diag of preconditioner, same shape as b.
-        max_iter (int): max CG iterations.
-        tol (float): stop tolerance on residual norm.
-        x0 (Optional[Tensor]): optional initial guess, same shape as b.
-
-    Returns:
-        x (Tensor): solution, same shape as b.
-    """
-    batch_size = b.shape[0]
-    # dims to sum over when computing inner‐products / norms:
-    sum_dims = tuple(range(1, b.dim()))
-    expand_shape = (batch_size,) + (1,) * (b.dim() - 1)
-
     if x0 is not None and x0.shape != b.shape:
         raise ValueError("x0 must have the same shape as b.")
+    with torch.no_grad():
+        x, info = _cg(A, b, M_diag, max_iter, tol, x0, project)
+    return _finish("Conjugate gradient", x, info, return_info, max_iter, (b, M_diag, x0))
 
-    # 1) init
-    if x0 is None:
-        x = torch.zeros_like(b)
-        r = b.clone()  # residual
-    else:
-        x = x0.clone()
-        r = b - A(x)
-    if M_diag is not None:
-        M_inv = 1.0 / M_diag
-        z = r * M_inv  # preconditioned residual
-    else:
-        z = r  # no preconditioner
-    p = z.clone()  # search direction
-    rs_old = torch.sum(r * z, dim=sum_dims)  # [B]
 
-    # # mask of active (not yet converged) systems
-    # active = torch.norm(r,dim=sum_dims) >= tol
-    r_norm = torch.linalg.vector_norm(r, ord=float("inf"), dim=sum_dims)
-    active = r_norm >= tol  # [B] bool mask
-    alpha_dtype = rs_old.dtype
-    minclamp = 1e-20 if alpha_dtype == torch.float64 else 1e-10
+def _cg(A, b, M_diag, max_iter, tol, x0, project):
+    dims, shape, precondition = _setup(b, M_diag, project)
+    x = torch.zeros_like(b) if x0 is None else x0.clone()
+    r = b.clone() if x0 is None else b - A(x)
+    z = precondition(r)
+    p = z.clone()
+    rz = torch.sum(r * z, dim=dims)
 
-    for i in range(max_iter):
+    tol = tol * torch.linalg.vector_norm(b, ord=torch.inf, dim=dims).clamp(min=1.0)
+    active = ~(torch.linalg.vector_norm(r, ord=torch.inf, dim=dims) < tol)
+    breakdown = torch.zeros_like(active)
+    for _ in range(max_iter):
         if not active.any():
-            return x
+            break
+        Ap = A(p)
+        pAp = torch.sum(p * Ap, dim=dims)
+        bad = active & ~((pAp > 0.0) & (rz > 0.0))
+        breakdown |= bad
+        active = active & ~bad
 
-        Ap = A(p)  # [B, D1…Dk]
-        denom = torch.sum(p * Ap, dim=sum_dims)  # [B]
-        alpha = rs_old / denom.clamp(min=minclamp)  # [B]
-        # zero‐out for converged
-        alpha = alpha * active.to(alpha_dtype)
+        alpha = torch.where(active, rz / torch.where(active, pAp, 1.0), 0.0).view(shape)
+        x.addcmul_(alpha, p)
+        r.addcmul_(alpha, Ap, value=-1.0)
+        active = active & ~(torch.linalg.vector_norm(r, ord=torch.inf, dim=dims) < tol)
 
-        # reshape alpha to broadcast over [D1…Dk]:
-        alpha_exp = alpha.view(expand_shape)
+        z = precondition(r)
+        rz_new = torch.sum(r * z, dim=dims)
+        beta = torch.where(active, rz_new / torch.where(active, rz, 1.0), 0.0).view(shape)
+        p.mul_(beta).add_(z).masked_fill_(~active.view(shape), 0.0)
+        rz = rz_new
 
-        # 4) update solution & residuals
-        x = x + alpha_exp * p
-        r = r - alpha_exp * Ap
+    return x, KrylovInfo(converged=~active & ~breakdown, breakdown=breakdown)
 
-        # check convergence
-        # r_norm = torch.norm(r, dim=sum_dims)
-        r_norm = torch.linalg.vector_norm(r, ord=float("inf"), dim=sum_dims)
-        active = r_norm >= tol
 
-        # precondition
-        if M_diag is not None:
-            z = r * M_inv
-        else:
-            z = r
+def minres_batch(
+    A: Callable[[torch.Tensor], torch.Tensor],
+    b: torch.Tensor,
+    M_diag: Optional[torch.Tensor] = None,
+    max_iter: int = 100,
+    tol: float = 1e-6,
+    project: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+    return_info: bool = False,
+):
+    """Batched preconditioned MINRES (Paige-Saunders) for symmetric, possibly indefinite A and positive M_diag."""
+    with torch.no_grad():
+        x, info = _minres(A, b, M_diag, max_iter, tol, project)
+    return _finish("MINRES", x, info, return_info, max_iter, (b, M_diag))
 
-        # update direction
-        rs_new = torch.sum(r * z, dim=sum_dims)
-        beta = rs_new / rs_old.clamp(min=minclamp)
-        beta = beta * active.to(beta.dtype)
-        beta_exp = beta.view(expand_shape)
 
-        p = z + beta_exp * p
-        rs_old = rs_new
+def _minres(A, b, M_diag, max_iter, tol, project):
+    dims, shape, precondition = _setup(b, M_diag, project)
+    tiny = torch.finfo(b.dtype).tiny
+    eps = torch.finfo(b.dtype).eps
 
-        # if i % 1 == 0 or i == max_iter - 1:
-        #     print(f"Iteration {i:3}: Residual norms = {r_norm}")
+    def col(t):
+        return t.view(shape)
 
-    if torch.any(active):
-        raise RuntimeError(f"Conjugate gradient did not converge in {max_iter} steps (resid={r_norm})")
-    return x
+    def safe(t):
+        return torch.where(t.abs() > tiny, t, 1.0)
+
+    x = torch.zeros_like(b)
+    r1 = r2 = b
+    y = precondition(r1)
+    beta_sq = torch.sum(r1 * y, dim=dims)
+    breakdown = ~(beta_sq >= 0.0)
+    beta = beta_sq.clamp(min=0.0).sqrt()
+    # MINRES only tracks phibar = ||r||_{M^-1}; since ||r||_inf <= sqrt(max M) ||r||_{M^-1}, this target
+    # guarantees the CG stopping test.
+    sqrt_max_m = 1.0 if M_diag is None else M_diag.expand_as(b).amax(dim=dims).sqrt()
+    target = tol * torch.linalg.vector_norm(b, ord=torch.inf, dim=dims).clamp(min=1.0) / sqrt_max_m
+    slack = 64.0 * eps * beta_sq.clamp(min=0.0)  # roundoff in r.M^-1 r near convergence is not a breakdown
+    active = (beta > 0.0) & ~breakdown
+
+    zeros = torch.zeros_like(beta)
+    old_beta, dbar, epsilon, phibar = zeros, zeros, zeros, beta
+    cs, sn = -torch.ones_like(beta), zeros
+    w = w2 = torch.zeros_like(b)
+    for iteration in range(max_iter):
+        if not active.any():
+            break
+        v = torch.where(col(active), y / col(safe(beta)), 0.0)
+        y = A(v)
+        if iteration > 0:
+            y = y - col(beta / safe(old_beta)) * r1
+        alpha = torch.sum(v * y, dim=dims)
+        y = y - col(alpha / safe(beta)) * r2
+        r1, r2 = r2, y
+        y = precondition(r2)
+        old_beta = beta
+        beta_sq = torch.sum(r2 * y, dim=dims)
+        bad = active & ~(beta_sq >= -slack)
+        beta = beta_sq.clamp(min=0.0).sqrt()
+
+        old_epsilon = epsilon
+        delta = cs * dbar + sn * alpha
+        gbar = sn * dbar - cs * alpha
+        epsilon = sn * beta
+        dbar = -cs * beta
+        gamma = torch.hypot(gbar, beta).clamp(min=eps)
+        cs, sn = gbar / gamma, beta / gamma
+        phi = cs * phibar
+        phibar = sn * phibar
+
+        w1, w2 = w2, w
+        w = (v - col(old_epsilon) * w1 - col(delta) * w2) / col(gamma)
+        x.addcmul_(col(torch.where(active, phi, 0.0)), w)
+
+        bad |= active & ~(torch.isfinite(phibar) & torch.isfinite(phi))
+        done = phibar <= target
+        breakdown |= bad & ~done
+        active = active & ~bad & ~done
+
+    return x, KrylovInfo(converged=~active & ~breakdown, breakdown=breakdown)
 
 
 # Example Usage

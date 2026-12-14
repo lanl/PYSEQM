@@ -1,14 +1,18 @@
+import warnings
+
 import pytest
 import torch
 
 from seqm.basics import Energy, Hamiltonian
 from seqm.ElectronicStructure import Electronic_Structure
 from seqm.Molecule import Molecule
+from seqm.seqm_functions import rcis_solver
+from seqm.seqm_functions.cg_solver import KrylovInfo
 from seqm.seqm_functions.constants import Constants
 from seqm.seqm_functions.rcis_batch import matrix_vector_product_batched, rcis_batch
 from seqm.seqm_functions.rcis_new import rcis_any_batch
 from seqm.seqm_functions.rcis_solver import (
-    _protected_root_bases,
+    _solve_adjoint,
     make_rcis_response_builder,
     validate_rcis_stability,
 )
@@ -312,6 +316,16 @@ def _run_uniform_with_inputs(molecule, inputs, nroots, root_tol):
     return _run_rcis_with_inputs(rcis_batch, molecule, inputs, nroots, root_tol)
 
 
+def _force_minres_fallback(monkeypatch):
+    """Make every deflated PCG lane report failure, so the adjoint is solved by the MINRES fallback."""
+
+    def failing_pcg(operator, b, **kwargs):
+        failed = torch.zeros(b.shape[0], dtype=torch.bool, device=b.device)
+        return torch.zeros_like(b), KrylovInfo(converged=failed, breakdown=failed)
+
+    monkeypatch.setattr(rcis_solver, "conjugate_gradient_batch", failing_pcg)
+
+
 def _run_mixed_with_inputs(molecule, inputs, nroots, root_tol):
     return _run_rcis_with_inputs(rcis_any_batch, molecule, inputs, nroots, root_tol)
 
@@ -322,24 +336,10 @@ def test_rcis_rejects_negative_root(device):
         validate_rcis_stability(energies, torch.tensor([1], dtype=torch.long, device=device))
 
 
-def test_protected_degenerate_basis_is_orthonormalized(device):
-    amplitudes = torch.tensor([[[1.0, 0.0, 0.0], [0.1, 1.0, 0.0]]], dtype=torch.float64, device=device)
-    evals = torch.tensor([[1.0, 1.0 + 1.0e-8]], dtype=torch.float64, device=device)
-    protected, counts = _protected_root_bases(
-        amplitudes,
-        evals,
-        torch.tensor([2], dtype=torch.long, device=device),
-        torch.tensor([0, 1], dtype=torch.long, device=device),
-        torch.ones(1, 3, dtype=torch.bool, device=device),
-        root_tol=1.0e-8,
-    )
-
-    for root in range(2):
-        basis = protected[0, root, : counts[0, root]]
-        torch.testing.assert_close(basis @ basis.T, torch.eye(2, dtype=basis.dtype, device=device))
-
-
-def test_rcis_adjoint_matches_dense_eigenproblem(device, methane_molecule_data):
+@pytest.mark.parametrize("fallback", [False, True], ids=["pcg", "minres_fallback"])
+def test_rcis_adjoint_matches_dense_eigenproblem(device, methane_molecule_data, fallback, monkeypatch):
+    if fallback:
+        _force_minres_fallback(monkeypatch)
     species, coordinates = methane_molecule_data
     molecule, e_mo, w = _rcis_scf_state(device, species, coordinates, n_states=3)
     nocc = int(molecule.nocc[0].item())
@@ -362,7 +362,10 @@ def test_rcis_adjoint_matches_dense_eigenproblem(device, methane_molecule_data):
         grads = torch.autograd.grad(loss, (inputs[1], inputs[2], inputs[3]), allow_unused=False)
         return loss.detach(), tuple(grad.detach() for grad in grads)
 
-    adjoint_loss, adjoint_grads = loss_and_grads(use_dense=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        adjoint_loss, adjoint_grads = loss_and_grads(use_dense=False)
+    assert any("MINRES" in str(warning.message) for warning in caught) == fallback
     dense_loss, dense_grads = loss_and_grads(use_dense=True)
 
     assert torch.allclose(adjoint_loss, dense_loss, rtol=1e-7, atol=1e-8)
@@ -422,3 +425,79 @@ def test_energy_cis_backward_flag_builds_coordinate_gradient(device, methane_mol
     assert total_energy.requires_grad
     assert torch.isfinite(gradient).all()
     torch.testing.assert_close(gradient[0, 0, 0], finite_difference, rtol=1.0e-3, atol=1.0e-4)
+
+
+def _synthetic_cis(device, degenerate=False):
+    nov, nroots = 40, 4
+    generator = torch.Generator().manual_seed(0)
+    diagonal = torch.linspace(1.0, 6.0, nov, dtype=torch.float64)
+    noise = 0.05 * torch.randn(nov, nov, dtype=torch.float64, generator=generator)
+    matrix = torch.diag(diagonal) + 0.5 * (noise + noise.T)
+    evals, vectors = torch.linalg.eigh(matrix)
+    if degenerate:
+        matrix = vectors @ torch.diag(torch.cat((evals[:1], evals[1:2], evals[1:2], evals[3:]))) @ vectors.T
+        evals, vectors = torch.linalg.eigh(matrix)
+    matrix, evals, vectors = matrix.to(device), evals.to(device), vectors.to(device)
+    amplitudes = vectors[:, :nroots].T.unsqueeze(0).contiguous()
+    return matrix, evals[:nroots].unsqueeze(0), amplitudes, diagonal.to(device).unsqueeze(0)
+
+
+def _solve_synthetic(matrix, evals, amplitudes, diagonal, grad):
+    nroots = amplitudes.shape[1]
+    return _solve_adjoint(
+        lambda v: v @ matrix,
+        grad,
+        amplitudes,
+        evals,
+        torch.tensor([nroots], device=matrix.device),
+        torch.ones(1, matrix.shape[0], dtype=torch.bool, device=matrix.device),
+        diagonal,
+        1.0e-10,
+    )
+
+
+def _direct_adjoint(matrix, omega, x, g):
+    """Bordered dense solve of (A - w) z = P g, x^T z = 0."""
+
+    nov = matrix.shape[0]
+    rhs = g - x * (x @ g)
+    system = torch.cat(
+        (
+            torch.cat((matrix - omega * torch.eye(nov, device=x.device, dtype=x.dtype), x[:, None]), 1),
+            torch.cat((x[None, :], x.new_zeros(1, 1)), 1),
+        )
+    )
+    return torch.linalg.solve(system, torch.cat((rhs, rhs.new_zeros(1))))[:nov]
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.0e-12])
+def test_deflated_adjoint_matches_direct_solve(device, scale):
+    matrix, evals, amplitudes, diagonal = _synthetic_cis(device)
+    grad = scale * torch.randn_like(amplitudes)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        adjoint = _solve_synthetic(matrix, evals, amplitudes, diagonal, grad)
+    for root in range(amplitudes.shape[1]):
+        expected = _direct_adjoint(matrix, evals[0, root], amplitudes[0, root], grad[0, root])
+        torch.testing.assert_close(adjoint[0, root] / scale, expected / scale, rtol=1e-7, atol=1e-8)
+
+
+def test_deflated_adjoint_rejects_rotation_dependent_degenerate_loss(device):
+    matrix, evals, amplitudes, diagonal = _synthetic_cis(device, degenerate=True)
+    grad = torch.zeros_like(amplitudes)
+    grad[0, 1] = amplitudes[0, 2]  # couples the degenerate pair asymmetrically
+    with pytest.raises(RuntimeError, match="degenerate"):
+        _solve_synthetic(matrix, evals, amplitudes, diagonal, grad)
+    grad[0, 2] = amplitudes[0, 1]  # symmetric coupling is rotation invariant and accepted
+    assert torch.isfinite(_solve_synthetic(matrix, evals, amplitudes, diagonal, grad)).all()
+
+
+def test_missed_lower_roots_fall_back_to_minres(device):
+    matrix, evals, amplitudes, diagonal = _synthetic_cis(device)
+    # claim only root 3 is known: the three lower roots make the deflated operator indefinite for PCG
+    evals, amplitudes = evals[:, 3:], amplitudes[:, 3:]
+    grad = torch.randn_like(amplitudes)
+    with pytest.warns(RuntimeWarning, match="MINRES"):
+        adjoint = _solve_synthetic(matrix, evals, amplitudes, diagonal, grad)
+    expected = _direct_adjoint(matrix, evals[0, 0], amplitudes[0, 0], grad[0, 0])
+    torch.testing.assert_close(adjoint[0, 0], expected, rtol=1e-7, atol=1e-8)
