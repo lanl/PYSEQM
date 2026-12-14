@@ -2,10 +2,10 @@ import torch
 
 from .excited_state_utils import (
     ORTH_STEP_FLOOR,
+    DavidsonBuffers,
     _uniform_molecule_dimensions,
     gather_new_subspace,
-    getMaxSubspacesize,
-    make_guess,
+    guess_columns,
     orthogonalize_to_current_subspace,
     raise_max_iterations,
     scatter_new_subspace,
@@ -48,18 +48,16 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
     ea_ei = e_mo[:, nocc:norb].unsqueeze(1) - e_mo[:, :nocc].unsqueeze(2)
     approxH = ea_ei.view(-1, nov)
 
-    maxSubspacesize = getMaxSubspacesize(dtype, device, nov, nroots, nmol=nmol, num_big_matrices=3)
-
-    V = torch.zeros(nmol, maxSubspacesize, nov, device=device, dtype=dtype)
-    AV = torch.empty_like(V)
-    BV = torch.empty_like(V)
-
     if init_amplitude_guess is None:
-        nstart, nroots = make_guess(approxH, nroots, maxSubspacesize, V, nmol, nov)
-
+        guess, nroots = guess_columns(approxH, nroots, nov)
+        nstart = guess.shape[1]
     else:
         nstart = nroots
-        V[:, :nstart, :] = init_amplitude_guess
+    space = DavidsonBuffers(mol, nov, nroots, nstart, dtype, device, ("V", "AV", "BV"), ("A", "B"))
+    if init_amplitude_guess is None:
+        space.V[:, :nstart].scatter_(2, guess.unsqueeze(2), 1.0)
+    else:
+        space.V[:, :nstart, :] = init_amplitude_guess
 
     max_iter = int(mol.seqm_parameters.get("excited_states", {}).get("max_iter", 200))
     vector_tol = ORTH_STEP_FLOOR * root_tol
@@ -83,37 +81,43 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
     # print("-" * len(header))
 
     chunk_plan_cache = {}
-    A_cache = torch.zeros(nmol, maxSubspacesize, maxSubspacesize, dtype=dtype, device=device)
-    B_cache = torch.zeros_like(A_cache)
     # host copies of vstart/vend avoid a device sync per molecule
     vstart_h = [0] * nmol
     vend_h = [int(nstart)] * nmol
     rebuild = [True] * nmol
     while davidson_iter <= max_iter:  # Davidson loop
-        V_batched, batch_idx, abs_idx, mask = gather_new_subspace(V, vstart, vend)
+        V_batched, batch_idx, abs_idx, mask = gather_new_subspace(space.V, vstart, vend)
 
         # Compute the matrix-vector product in the current subspace
         AV_batch, BV_batch = matrix_vector_product_batched(
-            mol, V_batched, w, ea_ei, Cocc, Cvirt, makeB=True, chunk_plan_cache=chunk_plan_cache
+            mol,
+            V_batched,
+            w,
+            ea_ei,
+            Cocc,
+            Cvirt,
+            makeB=True,
+            chunk_plan_cache=chunk_plan_cache,
+            memory_reserve=space.growth_bytes(),
         )
-        scatter_new_subspace(AV, AV_batch, batch_idx, abs_idx, mask)
-        scatter_new_subspace(BV, BV_batch, batch_idx, abs_idx, mask)
+        scatter_new_subspace(space.AV, AV_batch, batch_idx, abs_idx, mask)
+        scatter_new_subspace(space.BV, BV_batch, batch_idx, abs_idx, mask)
 
         # A and B are symmetric: project only the new columns and mirror them into the new rows.
         # Entries beyond vend must stay zero because rpa_subspace_eig relies on that padding.
         for i in torch.nonzero(~done).squeeze(1).tolist():
             if rebuild[i]:
-                A_cache[i].zero_()
-                B_cache[i].zero_()
+                space.A[i].zero_()
+                space.B[i].zero_()
             start, stop = (0 if rebuild[i] else vstart_h[i]), vend_h[i]
-            for cache, MV in ((A_cache, AV), (B_cache, BV)):
-                new_cols = V[i, :stop] @ MV[i, start:stop].T
+            for cache, MV in ((space.A, space.AV), (space.B, space.BV)):
+                new_cols = space.V[i, :stop] @ MV[i, start:stop].T
                 cache[i, :stop, start:stop] = new_cols
                 cache[i, start:stop, :start] = new_cols[:start].T
             rebuild[i] = False
         vend_max = max(vend_h)
-        A = A_cache[:, :vend_max, :vend_max]
-        B = B_cache[:, :vend_max, :vend_max]
+        A = space.A[:, :vend_max, :vend_max]
+        B = space.B[:, :vend_max, :vend_max]
         ApB = A + B
         AmB = A - B
 
@@ -123,7 +127,7 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
         X, Y = rpa_subspace_eig(ApB, AmB, nroots, zero_pad, e_val_n, done)
 
         amplitude_X, amplitude_Y, resid_norm, correction_directionR, correction_directionL = calc_rpa_residue(
-            AV, BV, X, Y, V, vend_max, e_val_n
+            space.AV, space.BV, X, Y, space.V, vend_max, e_val_n
         )
         # amplitude_X, amplitude_Y, resid_norm, correction_direction = calc_rpa_residue(AV,BV,X,Y,V,vend_max,e_val_n)
 
@@ -134,8 +138,10 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
 
         roots_not_converged = resid_norm > root_tol
 
+        n_new = (2 * roots_not_converged.sum(1)).tolist()
+        space.reserve(max((v + n for v, n, d in zip(vend_h, n_new, done.tolist()) if not d), default=0))
         mol_converged, done_this_loop, collapse_mask = update_subspace_status(
-            done, roots_not_converged, vend, maxSubspacesize, nov, davidson_iter, n_iters, vectors_per_root=2
+            done, roots_not_converged, vend, space.max_rows, nov, davidson_iter, n_iters, vectors_per_root=2
         )
         amplitude_store[0, done_this_loop] = amplitude_X[done_this_loop]
         amplitude_store[1, done_this_loop] = amplitude_Y[done_this_loop]
@@ -144,7 +150,7 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
         if collapse_mask.sum() > 0:
             # collapsing subspace means that the guess space will be reset to 2*nroots vectors. Following that, the roots that didn't converge this cycle
             # will also be added to the guess space. So we have to check if all these vectors will fit in
-            if torch.any(2 * roots_not_converged[collapse_mask].sum(dim=1) + 2 * nroots > maxSubspacesize):
+            if torch.any(2 * roots_not_converged[collapse_mask].sum(dim=1) + 2 * nroots > space.max_rows):
                 raise Exception("Insufficient memory to perform subspace expansion following collapse")
 
             mols_to_collapse = torch.nonzero(collapse_mask).squeeze(1)
@@ -154,12 +160,12 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
             for k, i in enumerate(mols_to_collapse.tolist()):
                 vend_i = vend_h[i]
                 rotation = XY_[k, :vend_i]
-                V[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, V[i, :vend_i, :])
-                AV[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, AV[i, :vend_i, :])
-                BV[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, BV[i, :vend_i, :])
-            V[collapse_mask, 2 * nroots :] = 0
-            AV[collapse_mask, 2 * nroots :] = 0
-            BV[collapse_mask, 2 * nroots :] = 0
+                space.V[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, space.V[i, :vend_i, :])
+                space.AV[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, space.AV[i, :vend_i, :])
+                space.BV[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, space.BV[i, :vend_i, :])
+            space.V[collapse_mask, 2 * nroots :] = 0
+            space.AV[collapse_mask, 2 * nroots :] = 0
+            space.BV[collapse_mask, 2 * nroots :] = 0
             vstart[collapse_mask] = 0
             vend[collapse_mask] = 2 * nroots
             n_collapses[collapse_mask] += 1
@@ -175,9 +181,9 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
 
             vstart_h[i] = vend_h[i]
             newsubspace = correction_directionR[i, roots_not_converged[i], :]
-            vend_h[i] = orthogonalize_to_current_subspace(V[i], newsubspace, vend_h[i], vector_tol)
+            vend_h[i] = orthogonalize_to_current_subspace(space.V[i], newsubspace, vend_h[i], vector_tol)
             newsubspace = correction_directionL[i, roots_not_converged[i], :]
-            vend_h[i] = orthogonalize_to_current_subspace(V[i], newsubspace, vend_h[i], vector_tol)
+            vend_h[i] = orthogonalize_to_current_subspace(space.V[i], newsubspace, vend_h[i], vector_tol)
             vstart[i], vend[i] = vstart_h[i], vend_h[i]
             if vend_h[i] - vstart_h[i] == 0:
                 done[i] = True
@@ -195,7 +201,7 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
             break
         if davidson_iter > max_iter:
             raise_max_iterations(
-                done, roots_not_converged, resid_norm, vend, maxSubspacesize, n_iters, n_collapses, nroots
+                done, roots_not_converged, resid_norm, vend, space.max_rows, n_iters, n_collapses, nroots
             )
 
     # print("-" * len(header))

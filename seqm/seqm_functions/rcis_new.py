@@ -17,9 +17,9 @@ from .constants import a0
 from .dipole import calc_dipole_matrix
 from .excited_state_utils import (
     ORTH_STEP_FLOOR,
+    DavidsonBuffers,
     gather_new_subspace,
     get_occ_virt,
-    getMaxSubspacesize,
     getMemUse,
     orthogonalize_to_current_subspace,
     print_rcis_analysis,
@@ -62,11 +62,6 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
     # ea_ei contains the list of orbital energy difference between the virtual and occupied orbitals
     approxH = ea_ei.view(-1, nov)
 
-    maxSubspacesize = getMaxSubspacesize(dtype, device, nov, nroots, nmol=nmol)  # TODO: User-defined
-
-    V = torch.zeros(nmol, maxSubspacesize, nov, device=device, dtype=dtype)
-    HV = torch.clone(V)
-
     vector_tol = ORTH_STEP_FLOOR * root_tol
 
     if init_amplitude_guess is None:
@@ -79,11 +74,13 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
 
         ediffs = ea_ei.clone().reshape(nmol, nov)
         ediffs.masked_fill_(~valid.view(nmol, nov), float("inf"))
-        vend, nroots_per_mol, nroots_target, nroots_max = make_guess_any_batch(
-            ediffs, nroots, maxSubspacesize, V, nmol, nov_batch
-        )
+        vend, nroots_target, nroots_max, guess = make_guess_any_batch(ediffs, nroots, nmol, nov_batch)
     else:
         raise NotImplementedError
+
+    space = DavidsonBuffers(mol, nov, nroots_max, int(vend.max().item()), dtype, device, vectors=("V", "HV"))
+    for i, k in enumerate(vend.tolist()):
+        space.V[i, torch.arange(k, device=device), guess[i, :k]] = 1.0
 
     max_iter = 100  # TODO: User-defined
     davidson_iter = 0
@@ -91,7 +88,7 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
     done = torch.zeros(nmol, dtype=torch.bool, device=device)
     if completed_mask is not None:
         done.copy_(completed_mask)
-        V[done] = 0.0
+        space.V[done] = 0.0
 
     # TODO: Test if orthogonal or nonorthogonal version is more efficient
     nonorthogonal = False  # TODO: User-defined/fixed
@@ -110,16 +107,18 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
     roots_not_converged = torch.zeros(nmol, nroots_max, dtype=torch.bool, device=device)
 
     while davidson_iter <= max_iter:  # Davidson loop
-        V_batched, batch_idx, abs_idx, mask = gather_new_subspace(V, vstart, vend, done)
+        V_batched, batch_idx, abs_idx, mask = gather_new_subspace(space.V, vstart, vend, done)
         if V_batched is None:
             break
 
         # Compute the matrix-vector product in the current subspace
-        HV_batch = matrix_vector_product_any_batched(mol, V_batched, w, ea_ei, Cocc, Cvirt)
-        scatter_new_subspace(HV, HV_batch, batch_idx, abs_idx, mask)
+        HV_batch = matrix_vector_product_any_batched(
+            mol, V_batched, w, ea_ei, Cocc, Cvirt, memory_reserve=space.growth_bytes()
+        )
+        scatter_new_subspace(space.HV, HV_batch, batch_idx, abs_idx, mask)
 
         vend_max = int(torch.max(vend).item())
-        H = torch.einsum("bno,bro->bnr", V[:, :vend_max], HV[:, :vend_max])
+        H = torch.einsum("bno,bro->bnr", space.V[:, :vend_max], space.HV[:, :vend_max])
 
         davidson_iter = davidson_iter + 1
 
@@ -130,17 +129,18 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
         )
 
         # Compute CIS amplitudes and the residual
-        amplitudes = torch.einsum("bvr,bvo->bro", e_vec_n, V[:, :vend_max, :])
+        amplitudes = torch.einsum("bvr,bvo->bro", e_vec_n, space.V[:, :vend_max, :])
         residual = torch.einsum(
-            "bvr,bvo->bro", e_vec_n, HV[:, :vend_max, :]
+            "bvr,bvo->bro", e_vec_n, space.HV[:, :vend_max, :]
         ) - amplitudes * e_val_n.unsqueeze(2)
         # resid_norm = torch.norm(residual,dim=2)
 
         resid_norm = torch.linalg.vector_norm(residual, dim=2, ord=torch.inf)
         roots_not_converged = (resid_norm > root_tol) & active_root_mask
 
+        space.reserve(int(torch.where(done, 0, vend + roots_not_converged.sum(1)).max().item()))
         mol_converged, done_this_loop, collapse_mask = update_subspace_status(
-            done, roots_not_converged, vend, maxSubspacesize, nov, davidson_iter, n_iters
+            done, roots_not_converged, vend, space.max_rows, nov, davidson_iter, n_iters
         )
         amplitude_store[done_this_loop] = amplitudes[done_this_loop]
 
@@ -151,14 +151,14 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
                     "Insufficient memory to perform even a single iteration of subspace expansion"
                 )
 
-            V[collapse_mask] = 0
+            space.V[collapse_mask] = 0
 
             idxs = torch.nonzero(collapse_mask, as_tuple=False).squeeze(1)
             for i in idxs:
                 ki = int(nroots_target[i].item())
-                V[i, :ki, :] = amplitudes[i, :ki, :]
-                HV[i, :ki, :] = torch.einsum("vr,vo->ro", e_vec_n[i, :, :ki], HV[i, :vend_max, :])
-                HV[i, ki:, :].zero_()
+                space.V[i, :ki, :] = amplitudes[i, :ki, :]
+                space.HV[i, :ki, :] = torch.einsum("vr,vo->ro", e_vec_n[i, :, :ki], space.HV[i, :vend_max, :])
+                space.HV[i, ki:, :].zero_()
                 vend[i] = ki
             vstart[collapse_mask] = 0
             n_collapses[collapse_mask] += 1
@@ -172,7 +172,7 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
             )
 
             vstart[i] = vend[i]
-            vend[i] = orthogonalize_to_current_subspace(V[i], newsubspace, vend[i], vector_tol)
+            vend[i] = orthogonalize_to_current_subspace(space.V[i], newsubspace, vend[i], vector_tol)
             if vend[i] - vstart[i] == 0:
                 done[i] = True
                 amplitude_store[i] = amplitudes[i]
@@ -200,7 +200,7 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
     if mol.verbose:
         print(f"Number of davidson iterations: {n_iters}, number of subspace collapses: {n_collapses}")
     converged = done
-    return e_val_n, amplitude_store, nroots_target, approxH, valid.view(nmol, nov), maxSubspacesize, converged
+    return e_val_n, amplitude_store, nroots_target, approxH, valid.view(nmol, nov), space.max_rows, converged
 
 
 def rcis_any_batch(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None, completed_mask=None):
@@ -236,7 +236,9 @@ def rcis_analysis(mol, excitation_energies, amplitudes, nroots_target, rpa=False
         mol.transition_dipole, mol.oscillator_strength = transition_dipole, oscillator_strength
 
 
-def matrix_vector_product_any_batched(mol, V, w, ea_ei, Cocc, Cvirt, makeB=False, parameters=None):
+def matrix_vector_product_any_batched(
+    mol, V, w, ea_ei, Cocc, Cvirt, makeB=False, parameters=None, memory_reserve=0
+):
     # C: Molecule Orbital Coefficients
     nmol, nNewRoots, _ = V.shape
 
@@ -248,7 +250,7 @@ def matrix_vector_product_any_batched(mol, V, w, ea_ei, Cocc, Cvirt, makeB=False
     # I often run out of memory because I calculate \sum_ia (ia||jb)V_ia in makeA_pi_batched for all the roots in V_ia
     # at once. To avoid this, we first estimate the peak memory usage and then chunk over nNewRoots.
     # TODO: Also chunk over the nmol dimension
-    need_to_chunk, chunk_size = getMemUse(V.dtype, V.device, mol, nNewRoots)
+    need_to_chunk, chunk_size = getMemUse(V.dtype, V.device, mol, nNewRoots, memory_reserve)
 
     if not need_to_chunk:
         P_xi = torch.einsum("bmi,bria,bna->brmn", Cocc, Via, Cvirt)
@@ -593,14 +595,14 @@ def calc_transition_dipoles_any_batch(
     return transition_dipole, oscillator_strength
 
 
-def make_guess_any_batch(ea_ei, nroots, maxSubspacesize, V, nmol, nov_batch):
+def make_guess_any_batch(ea_ei, nroots, nmol, nov_batch):
     # Make the davidson guess vectors
     sorted_ediff, sortedidx = torch.sort(
         ea_ei, stable=True, descending=False
     )  # stable to preserve the order of degenerate orbitals
 
     # Per-molecule degeneracy expansion starting from base nroots
-    nroots_per_mol = torch.empty(nmol, dtype=torch.long, device=V.device)
+    nroots_per_mol = torch.empty(nmol, dtype=torch.long, device=ea_ei.device)
     for i in range(nmol):
         nov_i = int(nov_batch[i].item())
         k = min(nroots, nov_i)
@@ -612,26 +614,9 @@ def make_guess_any_batch(ea_ei, nroots, maxSubspacesize, V, nmol, nov_batch):
             print(
                 f"Increasing the number of states calculated from {nroots} to {k} because of orbital degeneracies"
             )
-        # Respect maxSubspacesize; if degeneracy pushed past it, we’ll clamp
 
-    nroots_eff = torch.minimum(nroots_per_mol, torch.tensor(maxSubspacesize, device=V.device))
-
-    # Choose extra subspace per molecule, while keeping 2*nroots + extra <= maxSubspacesize
-    # and not exceeding available dimensionality
-    extra_by_avail = torch.clamp(nov_batch - nroots_eff, min=0)
-    extra = torch.minimum(
-        torch.minimum(extra_by_avail, torch.full_like(extra_by_avail, 7)),
-        torch.clamp(maxSubspacesize - 2 * nroots_eff, min=0),
-    )
-
-    nstart_per_mol = torch.minimum(nroots_eff + extra, torch.tensor(maxSubspacesize, device=V.device))
-
-    # Fill V with one-hot guesses for each molecule up to its own nstart
-    for i in range(nmol):
-        k = int(nstart_per_mol[i].item())
-        V[i, torch.arange(k, device=V.device), sortedidx[i, :k]] = 1.0
-
-    return nstart_per_mol, nroots_per_mol, nroots_eff, int(nroots_per_mol.max().item())
+    nstart_per_mol = torch.minimum(nroots_per_mol + 7, nov_batch)
+    return nstart_per_mol, nroots_per_mol, int(nroots_per_mol.max().item()), sortedidx
 
 
 def calc_cis_energy_any_batch(mol, w, e_mo, amplitude, rpa=False):

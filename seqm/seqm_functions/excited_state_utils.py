@@ -168,6 +168,16 @@ def orthogonalize_to_current_subspace(V, newsubspace, vend, tol):
     return vend + n_new
 
 
+def available_memory(device):
+    """Bytes free for new tensors, counting blocks PyTorch's caching allocator holds but is not using."""
+    if device.type == "cpu":
+        return psutil.virtual_memory().available
+    if device.type == "cuda":
+        free, _ = torch.cuda.mem_get_info(device)
+        return free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    raise ValueError("Unsupported device. Use 'cpu' or 'cuda'.")
+
+
 def getMaxSubspacesize(
     dtype, device, nov, nroots, nmol=1, num_big_matrices=2, memory_fraction=0.4, retry_memory_fraction=0.65
 ):
@@ -175,25 +185,15 @@ def getMaxSubspacesize(
     bytes_per_element = torch.finfo(dtype).bits // 8
 
     def _candidate(fraction):
-        if device.type == "cpu":
-            available_memory = psutil.virtual_memory().available
-        elif device.type == "cuda":
-            available_memory, _ = torch.cuda.mem_get_info(device)
-        else:
-            raise ValueError("Unsupported device. Use 'cpu' or 'cuda'.")
-        n_calculated = int(available_memory * fraction // (nov * nmol * bytes_per_element * num_big_matrices))
+        n_calculated = int(
+            available_memory(device) * fraction // (nov * nmol * bytes_per_element * num_big_matrices)
+        )
         return max(1, min(n_calculated, nov))
 
     max_subspace_size = _candidate(memory_fraction)
     min_required_subspace = min(nov, 3 * nroots)
     if max_subspace_size >= min_required_subspace:
         return max_subspace_size
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-        max_subspace_size = _candidate(memory_fraction)
-    if max_subspace_size >= min_required_subspace:
-        return max_subspace_size
-
     retry_size = _candidate(retry_memory_fraction)
     if retry_size >= min_required_subspace:
         return retry_size
@@ -205,24 +205,63 @@ def getMaxSubspacesize(
     )
 
 
-def getMemUse(dtype, device, mol, nroots=1):
-    """Estimate whether the two-electron matrix action must be root-chunked."""
-    if device.type == "cpu":
-        available_memory = psutil.virtual_memory().available
-    elif device.type == "cuda":
-        available_memory, _ = torch.cuda.mem_get_info(device)
-    else:
-        raise ValueError("Unsupported device type. Use 'cpu' or 'cuda'.")
+class DavidsonBuffers:
+    """Zero-padded ``vectors`` [nmol, rows, nov] and ``matrices`` [nmol, rows, rows] that double on demand up to the
+    memory-safe ``max_rows``. Read them as attributes and keep no other references across ``reserve``."""
 
+    def __init__(self, mol, nov, nroots, nstart, dtype, device, vectors, matrices=()):
+        nmol = mol.nmol
+        max_rows = getMaxSubspacesize(dtype, device, nov, nroots, nmol=nmol, num_big_matrices=len(vectors))
+        user_max = mol.seqm_parameters.get("excited_states", {}).get("max_subspace")
+        if user_max is not None:
+            max_rows = min(max_rows, int(user_max))
+        self.max_rows = max(max_rows, min(nov, nstart + 3 * nroots))
+        self.rows = min(nstart + 8 * nroots, self.max_rows)
+        self._square = frozenset(matrices)
+        itemsize = torch.finfo(dtype).bits // 8
+        self._row_bytes = len(vectors) * nmol * nov * itemsize
+        self._entry_bytes = len(matrices) * nmol * itemsize
+        for name in vectors:
+            setattr(self, name, torch.zeros(nmol, self.rows, nov, dtype=dtype, device=device))
+        for name in matrices:
+            setattr(self, name, torch.zeros(nmol, self.rows, self.rows, dtype=dtype, device=device))
+        self._names = (*vectors, *matrices)
+
+    def growth_bytes(self):
+        """Memory the buffers may still take, to keep free when planning matrix-vector chunks."""
+        return (self.max_rows - self.rows) * self._row_bytes + (
+            self.max_rows**2 - self.rows**2
+        ) * self._entry_bytes
+
+    def reserve(self, rows):
+        """Grow to hold ``rows`` rows; if memory has run out, cap ``max_rows`` here so the solver collapses."""
+        if rows <= self.rows or self.rows >= self.max_rows:
+            return
+        target = min(self.max_rows, max(rows, 2 * self.rows))
+        try:
+            for name in self._names:
+                old = getattr(self, name)
+                grown = old.new_zeros(old.shape[0], target, target if name in self._square else old.shape[2])
+                grown[:, : old.shape[1], : old.shape[2]] = old
+                setattr(self, name, grown)
+        except torch.OutOfMemoryError:
+            self.max_rows = self.rows
+        else:
+            self.rows = target
+
+
+def getMemUse(dtype, device, mol, nroots=1, reserve=0):
+    """Estimate whether the two-electron matrix action must be root-chunked, keeping ``reserve`` bytes free."""
+    free = max(0, available_memory(device) - reserve)
     bytes_per_element = torch.finfo(dtype).bits // 8
     mem_per_root = 200.0 * mol.nmol * (mol.molsize**2) * bytes_per_element
-    need_to_chunk = mem_per_root * nroots > available_memory
-    chunk_size = max(1, min(nroots, int(available_memory // mem_per_root))) if need_to_chunk else nroots
+    need_to_chunk = mem_per_root * nroots > free
+    chunk_size = max(1, min(nroots, int(free // mem_per_root))) if need_to_chunk else nroots
     return need_to_chunk, chunk_size
 
 
-def make_guess(ea_ei, nroots, maxSubspacesize, V, nmol, nov):
-    """Populate a uniform-batch Davidson guess from the lowest orbital gaps."""
+def guess_columns(ea_ei, nroots, nov):
+    """Lowest-gap transitions seeding a uniform-batch Davidson guess, and nroots widened over degenerate gaps."""
     sorted_ediff, sortedidx = torch.sort(ea_ei, stable=True, descending=False)
     nroots_expand = nroots
     while nroots_expand < len(sorted_ediff[0]) and torch.all(
@@ -235,19 +274,7 @@ def make_guess(ea_ei, nroots, maxSubspacesize, V, nmol, nov):
         )
         nroots = nroots_expand
 
-    extra_subspace = min(7, nov - nroots)
-    extra_subspace = (
-        extra_subspace
-        if 2 * nroots + extra_subspace < maxSubspacesize
-        else max(0, maxSubspacesize - 2 * nroots)
-    )
-    nstart = nroots + extra_subspace
-    V[
-        torch.arange(nmol, device=V.device).unsqueeze(1),
-        torch.arange(nstart, device=V.device),
-        sortedidx[:, :nstart],
-    ] = 1.0
-    return nstart, nroots
+    return sortedidx[:, : min(nov, nroots + 7)], nroots
 
 
 def get_occ_virt(mol, orbital_window=None, e_mo=None, molecular_orbitals=None):

@@ -9,6 +9,7 @@ from seqm.Molecule import Molecule
 from seqm.seqm_functions import rcis_solver
 from seqm.seqm_functions.cg_solver import KrylovInfo
 from seqm.seqm_functions.constants import Constants
+from seqm.seqm_functions.excited_state_utils import DavidsonBuffers
 from seqm.seqm_functions.rcis_batch import matrix_vector_product_batched, rcis_batch
 from seqm.seqm_functions.rcis_new import rcis_any_batch
 from seqm.seqm_functions.rcis_solver import (
@@ -16,6 +17,7 @@ from seqm.seqm_functions.rcis_solver import (
     make_rcis_response_builder,
     validate_rcis_stability,
 )
+from seqm.seqm_functions.rpa import rpa
 
 from ..reference_data import (
     AM1_AND_OM2_METHODS,
@@ -501,3 +503,48 @@ def test_missed_lower_roots_fall_back_to_minres(device):
         adjoint = _solve_synthetic(matrix, evals, amplitudes, diagonal, grad)
     expected = _direct_adjoint(matrix, evals[0, 0], amplitudes[0, 0], grad[0, 0])
     torch.testing.assert_close(adjoint[0, 0], expected, rtol=1e-7, atol=1e-8)
+
+
+def _davidson_roots(solver, molecule, e_mo, w, nroots, root_tol):
+    if solver == "rpa":
+        return rpa(molecule, w, e_mo, nroots, root_tol)[0]
+    return (rcis_batch if solver == "rcis" else rcis_any_batch)(molecule, w, e_mo, nroots, root_tol)[0]
+
+
+@pytest.mark.parametrize("solver", ["rcis", "rcis_mixed", "rpa"])
+def test_davidson_growing_subspace_matches_full_allocation(device, methanal_batch_data, solver, monkeypatch):
+    molecule, e_mo, w = _rcis_scf_state(device, *methanal_batch_data, n_states=1)
+    init, reserve, grown = DavidsonBuffers.__init__, DavidsonBuffers.reserve, []
+
+    def spy(self, rows):
+        before = self.rows
+        reserve(self, rows)
+        grown.append(self.rows > before)
+
+    monkeypatch.setattr(DavidsonBuffers, "reserve", spy)
+    energies = _davidson_roots(solver, molecule, e_mo, w, 1, 1.0e-10)
+    assert any(grown)
+
+    def full(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        reserve(self, self.max_rows)
+
+    monkeypatch.setattr(DavidsonBuffers, "__init__", full)
+    torch.testing.assert_close(
+        energies, _davidson_roots(solver, molecule, e_mo, w, 1, 1.0e-10), rtol=0.0, atol=1.0e-9
+    )
+
+
+@pytest.mark.parametrize("solver", ["rcis", "rcis_mixed", "rpa"])
+def test_small_subspace_cap_survives_degeneracy_expansion(device, solver):
+    angles = torch.arange(6, dtype=torch.float64) * (torch.pi / 3)
+    ring = torch.stack((angles.cos(), angles.sin(), torch.zeros(6, dtype=torch.float64)), dim=1)
+    coordinates = torch.cat((1.39 * ring, 2.48 * ring)).unsqueeze(0).to(device)
+    species = torch.tensor([[6] * 6 + [1] * 6], device=device)
+    molecule, e_mo, w = _rcis_scf_state(device, species, coordinates, n_states=1)
+
+    reference = _davidson_roots(solver, molecule, e_mo, w, 1, 1.0e-8)
+    molecule.seqm_parameters["excited_states"]["max_subspace"] = 1
+    energies = _davidson_roots(solver, molecule, e_mo, w, 1, 1.0e-8)
+    assert energies.shape[1] == 4
+    torch.testing.assert_close(energies[:, :3], reference[:, :3], rtol=0.0, atol=1.0e-7)

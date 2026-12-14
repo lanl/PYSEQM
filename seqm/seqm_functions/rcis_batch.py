@@ -10,12 +10,12 @@ from .constants import a0
 from .dipole import calc_dipole_matrix
 from .excited_state_utils import (
     ORTH_STEP_FLOOR,
+    DavidsonBuffers,
     _uniform_molecule_dimensions,
     gather_new_subspace,
     get_occ_virt,
-    getMaxSubspacesize,
     getMemUse,
-    make_guess,
+    guess_columns,
     orthogonalize_to_current_subspace,
     print_rcis_analysis,
     scatter_new_subspace,
@@ -93,36 +93,38 @@ def _run_uniform_davidson(
     # ea_ei contains the list of orbital energy difference between the virtual and occupied orbitals
     approxH = ea_ei.view(-1, nov)
 
-    maxSubspacesize = getMaxSubspacesize(dtype, device, nov, nroots=nroots, nmol=nmol)  # TODO: User-defined
-
-    V = torch.zeros(nmol, maxSubspacesize, nov, device=device, dtype=dtype)
-    HV = torch.clone(V)
-
     vector_tol = ORTH_STEP_FLOOR * root_tol
+    if init_amplitude_guess is None:
+        guess, nroots = guess_columns(approxH, nroots, nov)
+        nstart = guess.shape[1]
+    else:
+        nstart = nroots
+    space = DavidsonBuffers(mol, nov, nroots, nstart, dtype, device, vectors=("V", "HV"), matrices=("H",))
 
     if init_amplitude_guess is None:
-        nstart, nroots = make_guess(approxH, nroots, maxSubspacesize, V, nmol, nov)
+        space.V[:, :nstart].scatter_(2, guess.unsqueeze(2), 1.0)
     else:
         if best_guess_from_prev:
-            make_best_guess_from_previous_amplitudes(mol, init_amplitude_guess, V, nocc)
+            make_best_guess_from_previous_amplitudes(mol, init_amplitude_guess, space.V, nocc)
         else:
             if (
                 init_amplitude_guess.shape[-1] == norb
             ):  # initial amplitude guess provided in AO basis, i.e. transition density matrices
-                V[:, :nroots] = torch.einsum(
+                space.V[:, :nroots] = torch.einsum(
                     "bmi,brmn,bna->bria", Cocc, init_amplitude_guess[:, :nroots], Cvirt
                 ).flatten(start_dim=-2)
                 # need to orthonormalize, use the orthonormalization procedure below
                 # Normalize first vector
-                V[:, 0] /= torch.linalg.vector_norm(V[:, 0], dim=1, keepdim=True)
+                space.V[:, 0] /= torch.linalg.vector_norm(space.V[:, 0], dim=1, keepdim=True)
                 if nroots > 1:
                     for i in range(nmol):
-                        n_new = orthogonalize_to_current_subspace(V[i], V[i, 1:nroots], 1, vector_tol)
+                        n_new = orthogonalize_to_current_subspace(
+                            space.V[i], space.V[i, 1:nroots], 1, vector_tol
+                        )
                         if n_new < nroots:
                             raise RuntimeError("Some roots were lost while orthogonalizing, cannot proceed")
             else:  # initial amplitude guess provided in MO basis, assume orthonormalized
-                V[:, :nroots] = init_amplitude_guess[:, :nroots]
-        nstart = nroots
+                space.V[:, :nroots] = init_amplitude_guess[:, :nroots]
 
     max_iter = int(mol.seqm_parameters.get("excited_states", {}).get("max_iter", 200))
     davidson_iter = 0
@@ -131,7 +133,7 @@ def _run_uniform_davidson(
     done = torch.zeros(nmol, dtype=torch.bool, device=device)
     if completed_mask is not None:
         done.copy_(completed_mask)
-        V[done] = 0.0
+        space.V[done] = 0.0
 
     # TODO: Test if orthogonal or nonorthogonal version is more efficient
     nonorthogonal = False  # TODO: User-defined/fixed
@@ -146,22 +148,29 @@ def _run_uniform_davidson(
     n_iters = torch.zeros_like(vstart)
     chunk_plan_cache = {}
     roots_not_converged = torch.zeros(nmol, nroots, dtype=torch.bool, device=device)
-    H_cache = torch.zeros(nmol, maxSubspacesize, maxSubspacesize, dtype=dtype, device=device)
     # host copies of vstart/vend avoid a device sync per molecule
     vstart_h = [0] * nmol
     vend_h = [int(nstart)] * nmol
     rebuild_H = [True] * nmol
+    e_vec_prev = None
 
     while davidson_iter <= max_iter:  # Davidson loop
-        V_batched, batch_idx, abs_idx, mask = gather_new_subspace(V, vstart, vend, done)
+        V_batched, batch_idx, abs_idx, mask = gather_new_subspace(space.V, vstart, vend, done)
         if V_batched is None:
             break
 
         # Compute the matrix-vector product in the current subspace
         HV_batch = matrix_vector_product_batched(
-            mol, V_batched, w, ea_ei, Cocc, Cvirt, chunk_plan_cache=chunk_plan_cache
+            mol,
+            V_batched,
+            w,
+            ea_ei,
+            Cocc,
+            Cvirt,
+            chunk_plan_cache=chunk_plan_cache,
+            memory_reserve=space.growth_bytes(),
         )
-        scatter_new_subspace(HV, HV_batch, batch_idx, abs_idx, mask)
+        scatter_new_subspace(space.HV, HV_batch, batch_idx, abs_idx, mask)
 
         vend_max = max(vend_h)
         active_mask = ~done
@@ -170,11 +179,11 @@ def _run_uniform_davidson(
             # vstart is advanced past a collapse, so a collapsed molecule needs the explicit rebuild flag
             start, stop = (0 if rebuild_H[i] else vstart_h[i]), vend_h[i]
             # H is symmetric, so the new rows are the transpose of the new columns
-            h_new = V[i, :stop] @ HV[i, start:stop].T
-            H_cache[i, :stop, start:stop] = h_new
-            H_cache[i, start:stop, :start] = h_new[:start].T
+            h_new = space.V[i, :stop] @ space.HV[i, start:stop].T
+            space.H[i, :stop, start:stop] = h_new
+            space.H[i, start:stop, :start] = h_new[:start].T
         rebuild_H = [False] * nmol
-        H = H_cache[:, :vend_max, :vend_max]
+        H = space.H[:, :vend_max, :vend_max]
 
         davidson_iter = davidson_iter + 1
         n_iters[~done] = davidson_iter
@@ -183,15 +192,17 @@ def _run_uniform_davidson(
         e_vec_n = get_subspace_eig_batched(H, nroots, vend, e_val_n, done, nonorthogonal)
 
         # Compute CIS amplitudes and the residual
-        amplitudes = torch.einsum("bvr,bvo->bro", e_vec_n, V[:, :vend_max, :])
-        residual = torch.einsum("bvr,bvo->bro", e_vec_n, HV[:, :vend_max, :])
+        amplitudes = torch.einsum("bvr,bvo->bro", e_vec_n, space.V[:, :vend_max, :])
+        residual = torch.einsum("bvr,bvo->bro", e_vec_n, space.HV[:, :vend_max, :])
         residual.addcmul_(amplitudes, e_val_n.unsqueeze(2), value=-1.0)
         # resid_norm = torch.norm(residual,dim=2)
         resid_norm = torch.linalg.vector_norm(residual, dim=2, ord=torch.inf)
         roots_not_converged = resid_norm > root_tol
 
+        n_new = roots_not_converged.sum(1).tolist()
+        space.reserve(max((v + n for v, n, d in zip(vend_h, n_new, done.tolist()) if not d), default=0))
         mol_converged, done_this_loop, collapse_mask = update_subspace_status(
-            done, roots_not_converged, vend, maxSubspacesize, nov, davidson_iter, n_iters
+            done, roots_not_converged, vend, space.max_rows, nov, davidson_iter, n_iters
         )
         amplitude_store[done_this_loop] = amplitudes[done_this_loop]
 
@@ -202,17 +213,24 @@ def _run_uniform_davidson(
                     "Insufficient memory to perform even a single iteration of subspace expansion"
                 )
 
-            V[collapse_mask] = 0
-            V[collapse_mask, :nroots, :] = amplitudes[collapse_mask]
-            HV[collapse_mask, :nroots, :] = torch.einsum(
-                "bvr,bvo->bro", e_vec_n[collapse_mask], HV[collapse_mask, :vend_max, :]
-            )
-            HV[collapse_mask, nroots:] = 0
-            vstart[collapse_mask] = 0
-            vend[collapse_mask] = nroots
+            # Thick restart: keep the Ritz vectors and the previous Ritz vectors of the unconverged roots
             n_collapses[collapse_mask] += 1
             for i in torch.nonzero(collapse_mask).squeeze(1).tolist():
-                vstart_h[i], vend_h[i], rebuild_H[i] = 0, nroots, True
+                n = vend_h[i]
+                previous = e_vec_prev[i, :n, roots_not_converged[i]].T
+                previous = torch.nn.functional.pad(previous, (0, n - previous.shape[1]))
+                K = e_vec_n.new_zeros(nroots + previous.shape[0], n)
+                K[:nroots] = e_vec_n[i, :n].T
+                K = K[: orthogonalize_to_current_subspace(K, previous, nroots, vector_tol)]
+                nkeep = K.shape[0]
+                space.V[i, :nkeep] = K @ space.V[i, :n]
+                space.HV[i, :nkeep] = K @ space.HV[i, :n]
+                space.V[i, nkeep:n], space.HV[i, nkeep:n] = 0.0, 0.0
+                e_vec_n[i] = 0.0
+                e_vec_n[i, :nroots] = torch.eye(nroots, dtype=dtype, device=device)
+                vstart_h[i], vend_h[i], rebuild_H[i] = 0, nkeep, True
+                vstart[i], vend[i] = 0, nkeep
+        e_vec_prev = e_vec_n
 
         # Orthogonalize the residual vectors for molecules
         orthogonalize_mask = (~done) & (~mol_converged)  # & (~collapse_condition)
@@ -226,7 +244,7 @@ def _run_uniform_davidson(
             )
 
             vstart_h[i] = vend_h[i]
-            vend_h[i] = orthogonalize_to_current_subspace(V[i], newsubspace, vend_h[i], vector_tol)
+            vend_h[i] = orthogonalize_to_current_subspace(space.V[i], newsubspace, vend_h[i], vector_tol)
             vstart[i], vend[i] = vstart_h[i], vend_h[i]
             if vend_h[i] - vstart_h[i] == 0:
                 done[i] = True
@@ -255,7 +273,7 @@ def _run_uniform_davidson(
     # ``done`` is the solver's historical completion signal: a root can also
     # finish when no further linearly independent correction is available.
     converged = done
-    return e_val_n, amplitude_store, nroots_target, approxH, valid_transition_mask, maxSubspacesize, converged
+    return e_val_n, amplitude_store, nroots_target, approxH, valid_transition_mask, space.max_rows, converged
 
 
 def rcis_batch(
@@ -308,7 +326,7 @@ def rcis_batch(
 
 
 def matrix_vector_product_batched(
-    mol, V, w, ea_ei, Cocc, Cvirt, makeB=False, parameters=None, chunk_plan_cache=None
+    mol, V, w, ea_ei, Cocc, Cvirt, makeB=False, parameters=None, chunk_plan_cache=None, memory_reserve=0
 ):
     # C: Molecule Orbital Coefficients
     nmol, nNewRoots, _ = V.shape
@@ -323,11 +341,11 @@ def matrix_vector_product_batched(
     # TODO: Also chunk over the nmol dimension
     chunk_key = int(nNewRoots)
     if chunk_plan_cache is None:
-        need_to_chunk, chunk_size = getMemUse(V.dtype, V.device, mol, nNewRoots)
+        need_to_chunk, chunk_size = getMemUse(V.dtype, V.device, mol, nNewRoots, memory_reserve)
     else:
         plan = chunk_plan_cache.get(chunk_key)
         if plan is None:
-            plan = getMemUse(V.dtype, V.device, mol, nNewRoots)
+            plan = getMemUse(V.dtype, V.device, mol, nNewRoots, memory_reserve)
             chunk_plan_cache[chunk_key] = plan
         need_to_chunk, chunk_size = plan
     if not need_to_chunk:
