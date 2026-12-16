@@ -1359,6 +1359,7 @@ class Molecular_Dynamics_Basic(torch.nn.Module):
         md_classes = {
             "Molecular_Dynamics_Basic": Molecular_Dynamics_Basic,
             "Molecular_Dynamics_Langevin": Molecular_Dynamics_Langevin,
+            "Molecular_Dynamics_GLE": Molecular_Dynamics_GLE,
             "XL_BOMD": XL_BOMD,
             "KSA_XL_BOMD": KSA_XL_BOMD,
         }
@@ -1373,8 +1374,13 @@ class Molecular_Dynamics_Basic(torch.nn.Module):
             kwargs["damp"] = ckpt["damp"]
         if md_type in ("XL_BOMD", "KSA_XL_BOMD"):
             kwargs["xl_bomd_params"] = ckpt["xl_bomd_params"]
+        if md_type == "Molecular_Dynamics_GLE":
+            gle = ckpt["gle"]
+            kwargs.update(A=gle["A"], C=gle["C"])
 
         md = md_cls(**kwargs).to(device)
+        if md_type == "Molecular_Dynamics_GLE":
+            md._gle_restart = {"s": ckpt["gle"]["s"], "ethermo": ckpt["gle"]["ethermo"]}
 
         if md_type in ("XL_BOMD", "KSA_XL_BOMD"):
             xl = ckpt["xl_ctx"]
@@ -1592,6 +1598,164 @@ class Molecular_Dynamics_Langevin(Molecular_Dynamics_Basic):
             one_me = -torch.expm1(s)
             self.langevin_c2 = torch.sqrt(one_me * self.Temp * molecule.mass_inverse) * CONSTANTS.VEL_SCALE
         return super().initialize(molecule, remove_com, learned_parameters, steps=steps, *args, **kwargs)
+
+
+_GLE_LIBRARY = os.path.join(os.path.dirname(__file__), "params", "gle", "quantum_thermostat.json")
+_HC_OVER_KB = 1.4387769  # cm*K; hbar*omega/(kB*T) = _HC_OVER_KB * wavenumber[cm^-1] / T[K]
+_A_TO_INV_FS = {"1/fs": 1.0, "1/ps": 1.0e-3}
+
+
+def select_quantum_gle(temperature, max_frequency=4000.0, coupling="strong", n_aux=6):
+    """Bundled GLE4MD quantum-thermostat set covering ``max_frequency`` (cm^-1) at ``temperature`` (K).
+
+    Sets are fitted for hbar*omega/(kB*T) <= x_max at a reference temperature T0, and are rescaled to T
+    by A -> A*T/T0 and C -> C*T/T0 (x_max fixed). The smallest x_max covering
+    ``1.4387769*max_frequency/temperature`` is used; nothing is interpolated or extrapolated.
+    Returns ``(A [1/fs], C [K], entry)``.
+    """
+    if not (temperature > 0 and max_frequency > 0):
+        raise ValueError("Temp and max_frequency must be positive.")
+    with open(_GLE_LIBRARY) as fh:
+        entries = json.load(fh)["entries"]
+    pool = sorted(
+        (e for e in entries if e["coupling"] == coupling and e["n_aux"] == n_aux), key=lambda e: e["x_max"]
+    )
+    if not pool:
+        avail = sorted({(e["coupling"], e["n_aux"]) for e in entries})
+        raise ValueError(
+            f"No bundled GLE parameters for coupling={coupling!r}, n_aux={n_aux}. "
+            f"Available (coupling, n_aux): {avail}. Use one of these, or pass your own A and C."
+        )
+    x_need = _HC_OVER_KB * max_frequency / temperature
+    e = next((e for e in pool if e["x_max"] >= x_need * (1.0 - 1e-9)), None)
+    if e is None:
+        f_top = pool[-1]["x_max"] * temperature / _HC_OVER_KB
+        raise ValueError(
+            f"max_frequency={max_frequency:g} cm^-1 at {temperature:g} K is outside the range covered by "
+            f"the bundled quantum-thermostat parameters (coupling={coupling!r}, n_aux={n_aux}), which "
+            f"are fitted up to {f_top:.0f} cm^-1 at this temperature. Supply matrices fitted for this "
+            f"range with A= and C= (generate them at gle4md.org). Lowering max_frequency to "
+            f"{f_top:.0f} cm^-1 or below would only relax the parameter selection: the thermostat still "
+            f"acts on all modes, and modes above {f_top:.0f} cm^-1 lie outside the fitted range."
+        )
+    lam = temperature / e["reference_temperature"]
+    return np.asarray(e["A"]) * _A_TO_INV_FS[e["units"]["A"]] * lam, np.asarray(e["C"]) * lam, e
+
+
+class Molecular_Dynamics_GLE(Molecular_Dynamics_Langevin):
+    """Generalized-Langevin (colored noise) thermostat, after i-PI's ``ThermoGLE``.
+
+    Each Cartesian degree of freedom, with mass-scaled momentum s0 = sqrt(m) v, is coupled to ``ns``
+    auxiliary momenta; every half step s <- T s + S xi with T = exp(-A dt/2), S S^T = kB (C - T C T^T).
+
+    With ``A`` and ``C`` omitted, a bundled GLE4MD quantum-thermostat set is chosen for ``Temp`` and
+    ``max_frequency`` (cm^-1), ``coupling`` and ``n_aux`` (see ``select_quantum_gle``). Otherwise pass
+    matrices from gle4md.org: ``A`` in ``A_units`` ("1/fs" or "1/ps"), ``C`` in K (``Temp * I`` if omitted).
+    ``ethermo`` (eV, per molecule) is the energy absorbed by the bath.
+    """
+
+    def __init__(
+        self,
+        A=None,
+        C=None,
+        A_units="1/fs",
+        *args,
+        max_frequency=4000.0,
+        coupling="strong",
+        n_aux=6,
+        **kwargs,
+    ):
+        if A is None and C is not None:
+            raise ValueError("C was given without A.")
+        if A_units not in _A_TO_INV_FS:
+            raise ValueError(f"A_units must be one of {list(_A_TO_INV_FS)}, got {A_units!r}")
+        super().__init__(None, *args, **kwargs)
+        self.gle_info = None
+        if A is None:
+            A, C, self.gle_info = select_quantum_gle(self.Temp, max_frequency, coupling, n_aux)
+        else:
+            A = np.atleast_2d(np.asarray(A, dtype=np.float64)) * _A_TO_INV_FS[A_units]
+        C = None if C is None else np.atleast_2d(np.asarray(C, dtype=np.float64))
+        if A.shape[0] != A.shape[1] or (C is not None and C.shape != A.shape):
+            raise ValueError("A and C must be square matrices of the same size.")
+        self.gle_A, self.gle_C, self.ns = A, C, A.shape[0] - 1
+        self._gle_restart = None
+
+    def _build_gle_matrices(self, molecule):
+        kw = {"dtype": molecule.coordinates.dtype, "device": molecule.coordinates.device}
+        A = torch.as_tensor(self.gle_A, **kw)
+        C = (
+            torch.eye(self.ns + 1, **kw) * self.Temp
+            if self.gle_C is None
+            else torch.as_tensor(self.gle_C, **kw)
+        )
+        T = torch.linalg.matrix_exp(-0.5 * self.timestep * A)  # thermostat acts for dt/2 on each side
+        SST = CONSTANTS.VEL_SCALE**2 * (C - T @ C @ T.T)  # C in K; VEL_SCALE**2 = kB in amu*A^2/fs^2/K
+        w, V = torch.linalg.eigh(0.5 * (SST + SST.T))
+        if w.min() < -1e-8 * w.abs().max().clamp_min(1e-30):
+            raise ValueError("GLE matrices A, C give a non-positive-definite noise covariance.")
+        self._gle_T, self._gle_C = T, C
+        self._gle_S = (V * w.clamp_min(0.0).sqrt()) @ V.T
+
+    def _init_gle_state(self, molecule):
+        dtype, device = molecule.coordinates.dtype, molecule.coordinates.device
+        self._gle_sm, self._gle_smi = molecule.mass.sqrt(), molecule.mass_inverse.sqrt()
+        self._gle_live = (molecule.mass > 0).to(dtype)  # padded atoms carry no momentum
+        shape = (self.ns + 1, *molecule.coordinates.shape)
+        if self._gle_restart is not None:
+            s = self._gle_restart["s"].to(device=device, dtype=dtype)
+            if tuple(s.shape) != (self.ns, *shape[1:]):
+                raise RuntimeError(
+                    f"Checkpoint GLE state has shape {tuple(s.shape)}, expected {(self.ns, *shape[1:])}."
+                )
+            self._gle_p = torch.cat((torch.zeros_like(s[:1]), s))
+            self.ethermo = self._gle_restart["ethermo"].to(device=device, dtype=dtype)
+            self._gle_restart = None
+            return
+        L = torch.linalg.cholesky(CONSTANTS.VEL_SCALE**2 * self._gle_C)
+        z = torch.randn(shape, dtype=dtype, device=device)
+        self._gle_p = (L @ z.view(self.ns + 1, -1)).view(shape) * self._gle_live
+        self.ethermo = torch.zeros(int(molecule.nmol), dtype=dtype, device=device)
+
+    def _apply_langevin_thermostat(self, molecule):
+        """One dt/2 GLE step (overrides the Langevin hook used by ``one_step``)."""
+        with torch.no_grad():
+            p = self._gle_p
+            p[0] = molecule.velocities * self._gle_sm
+            b = p.view(self.ns + 1, -1)
+            new = torch.addmm(self._gle_T @ b, self._gle_S, torch.randn_like(b)).view_as(p) * self._gle_live
+            molecule.velocities.copy_(new[0] * self._gle_smi)
+            self.ethermo += (
+                0.5 * (p[0].pow(2).sum((1, 2)) - new[0].pow(2).sum((1, 2))) * CONSTANTS.KINETIC_ENERGY_SCALE
+            )
+            self._gle_p = new
+
+    def initialize(
+        self, molecule, remove_com=None, learned_parameters=None, steps: Optional[int] = None, *args, **kwargs
+    ):
+        self._build_gle_matrices(molecule)
+        self._init_gle_state(molecule)
+        g = self.gle_info
+        print(
+            "GLE Quantum thermostat: "
+            + (
+                f"parameter set ({g['coupling']} coupling, {g['n_aux']} auxiliary variables), "
+                f"valid up to {g['x_max'] * self.Temp / _HC_OVER_KB:.0f} cm^-1 at {self.Temp:g} K"
+                if g
+                else "custom matrices"
+            )
+        )
+        return super().initialize(molecule, remove_com, learned_parameters, steps=steps, *args, **kwargs)
+
+    def _build_checkpoint_base(self, *args, **kwargs):
+        ckpt = super()._build_checkpoint_base(*args, **kwargs)
+        ckpt["gle"] = {
+            "A": self.gle_A,
+            "C": self.gle_C,
+            "s": self._tensor_cpu(self._gle_p[1:]),
+            "ethermo": self._tensor_cpu(self.ethermo),
+        }
+        return ckpt
 
 
 class XL_BOMD(Molecular_Dynamics_Langevin):

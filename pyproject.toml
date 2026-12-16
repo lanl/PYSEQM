@@ -64,7 +64,7 @@ include-package-data = true
 exclude = ["tests*"]
 
 [tool.setuptools.package-data]
-seqm = ["params/*.csv", "params/*/*.csv"]
+seqm = ["params/*.csv", "params/*/*.csv", "params/gle/*.json"]
 
 [tool.ruff]
 line-length = 110

@@ -24,7 +24,10 @@ Engines available
 - ``Molecular_Dynamics_Langevin`` — BOMD with a Langevin thermostat (adds
   friction and random forces to control temperature).
 
-Both engines share the **same output system** (console, XYZ trajectory, and an
+- ``Molecular_Dynamics_GLE`` — MD with a quantum thermostat using generalized-Langevin
+  equation that approximately includes zero-point energy of vibrational modes
+
+All engines share the **same output system** (console, XYZ trajectory, and an
 HDF5 file **per molecule**) and the **same checkpoint/restart mechanism**.
 
 Units & conventions
@@ -424,6 +427,137 @@ Usage mirrors the BOMD engine. The temperature for the thermostat is specified b
    ).to(device)
 
    _ = md_langevin.run(molecule, steps=10000, remove_com=('linear', 100))
+
+Quantum Thermostat: GLE
+-----------------------
+
+The quantum thermostat provides an approximate way to include nuclear
+quantum effects in molecular dynamics without explicitly treating the
+nuclei quantum-mechanically. Unlike a classical Langevin thermostat,
+which assigns the same average kinetic energy to all vibrational modes,
+the quantum thermostat uses frequency-dependent noise to account for
+zero-point motion in higher-frequency vibrations.
+
+This is particularly useful for sampling molecular configurations for
+absorption spectra and initial conditions for nonadiabatic dynamics.
+The implementation is based on the generalized Langevin equation (GLE)
+thermostat of Ceriotti *et al.*
+
+Usage
+~~~~~
+
+Quantum-thermostatted MD can be performed using
+``Molecular_Dynamics_GLE`` in place of ``Molecular_Dynamics_Langevin``:
+
+.. code-block:: python
+
+   from seqm.MolecularDynamics import Molecular_Dynamics_GLE
+
+   md = Molecular_Dynamics_GLE(
+       seqm_parameters=seqm_parameters,
+       Temp=300.0,
+       timestep=0.5,
+       output=output,
+   ).to(device)
+
+   md.run(molecule, steps=10000, remove_com=('linear', 100))
+
+PYSEQM automatically selects and scales the thermostat parameters
+for the requested temperature.
+
+The bundled parameterization is designed for molecular sampling using
+strong coupling and six auxiliary variables. By default, the thermostat
+is required to cover vibrational frequencies up to 4000 cm\ :sup:`-1`,
+which is sufficient for most organic molecules containing C, H, N and O.
+
+Optional parameters
+~~~~~~~~~~~~~~~~~~~
+
+``max_frequency``
+    Required upper limit of the vibrational frequency range covered by
+    the thermostat parameterization, in cm\ :sup:`-1` (default: 4000).
+
+The maximum frequency covered by a fitted quantum thermostat depends
+on the target temperature. The bundled parameterization covers
+approximately 4170 cm\ :sup:`-1` at 300 K and 2780 cm\ :sup:`-1`
+at 200 K.
+
+Consequently, for the default frequency range, the bundled parameters
+can be used at temperatures of approximately 288 K and above. For
+lower temperatures or higher vibrational frequencies, custom
+thermostat parameters are required.
+
+Custom thermostat parameters
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The GLE thermostat is defined by a drift matrix :math:`A` and a
+covariance matrix :math:`C`. Custom matrices can be obtained from
+`GLE4MD <https://gle4md.org>`_ by selecting the quantum thermostat
+and specifying the desired temperature, frequency range, number of
+auxiliary variables and coupling strength.
+
+.. code-block:: python
+
+   md = Molecular_Dynamics_GLE(
+       seqm_parameters=seqm_parameters,
+       Temp=200.0,
+       timestep=0.5,
+       A=A,
+       C=C,
+       A_units="1/ps",
+       output=output,
+   ).to(device)
+
+The covariance matrix ``C`` must be supplied in kelvin, and
+``A_units`` specifies whether the drift matrix is given in
+``"1/ps"`` or ``"1/fs"``.
+
+Custom matrices are not automatically rescaled and should be generated
+for the intended simulation temperature and vibrational frequency range.
+
+Supplying only ``A`` constructs a classical GLE thermostat with
+:math:`C = T I`.
+
+Output and interpretation
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The reported temperature is calculated from the instantaneous nuclear
+kinetic energy. For a quantum thermostat, its average is generally
+higher than the target temperature because of zero-point motion.
+This is expected and does not indicate overheating.
+
+The energy exchanged with the thermostat is available through
+``md.ethermo`` (eV per molecule), with positive values corresponding
+to energy absorbed by the thermostat.
+
+Limitations
+~~~~~~~~~~~
+
+The quantum thermostat is designed to reproduce the quantum
+fluctuations of harmonic vibrational modes. The target average
+kinetic energy of a mode with angular frequency :math:`\omega` is
+
+.. math::
+
+   \langle E_\mathrm{kin} \rangle =
+   \frac{\hbar\omega}{4}
+   \coth\left(\frac{\hbar\omega}{2k_BT}\right).
+
+For anharmonic systems, energy can be transferred unphysically from
+high-frequency to low-frequency modes, a phenomenon known as
+zero-point energy leakage. Strong thermostat coupling helps reduce
+this effect but does not eliminate it.
+
+The accuracy of the resulting distributions is therefore system
+dependent, particularly for highly flexible or strongly anharmonic
+molecules.
+
+References
+~~~~~~~~~~
+
+- Ceriotti, Bussi and Parrinello, Phys. Rev. Lett. 103, 030603 (2009).
+- Ceriotti, Bussi and Parrinello, J. Chem. Theory Comput. 6,
+  1170–1180 (2010).
 
 Reading HDF5 outputs in Python
 ------------------------------
