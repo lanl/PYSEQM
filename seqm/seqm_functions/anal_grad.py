@@ -596,8 +596,8 @@ def w_der(const, Z, tore, ni, nj, w_x, rij, xij, Xij, idxi, idxj, gss, gpp, gp2,
 from .constants import overlap_cutoff
 
 
-def overlap_der_finiteDiff(overlap_KAB_x, idxi, idxj, rij, Xij, beta, ni, nj, zeta, qn_int):
-    """Finite-difference derivative of the beta-weighted overlap blocks (only pairs within the overlap cutoff)."""
+def overlap_der_raw(overlap_x, idxi, idxj, rij, Xij, ni, nj, zeta, qn_int):
+    """Plain overlap derivative dS/dx of the pair blocks w.r.t. atom i (the basis metric; no beta)."""
     pairs = (rij <= overlap_cutoff).nonzero(as_tuple=False).squeeze(1)
     if pairs.numel() > 0:
         ni_p, nj_p = ni[pairs].repeat(2), nj[pairs].repeat(2)
@@ -609,8 +609,15 @@ def overlap_der_finiteDiff(overlap_KAB_x, idxi, idxj, rij, Xij, beta, ni, nj, ze
         def rotate(local, units):
             return {"overlap": diatom_overlap_rotate(local["terms"], units)}
 
-        overlap_KAB_x[pairs] = _radial_rotation_derivative(local_at, rotate, Xij[pairs])["overlap"]
+        overlap_x[pairs] = _radial_rotation_derivative(local_at, rotate, Xij[pairs])["overlap"]
 
+
+def overlap_der_finiteDiff(overlap_KAB_x, idxi, idxj, rij, Xij, beta, ni, nj, zeta, qn_int):
+    """
+    Derivative of the resonance integrals (beta_mu + beta_nu) S_mu,nu / 2 (core Hamiltonian), i.e. beta-weighted
+    dS/dx, NOT the plain overlap derivative; for that use ``overlap_der_raw``.
+    """
+    overlap_der_raw(overlap_KAB_x, idxi, idxj, rij, Xij, ni, nj, zeta, qn_int)
     overlap_KAB_x[..., 0, 0] *= (beta[idxi, 0] + beta[idxj, 0]).unsqueeze(1)
     overlap_KAB_x[..., 0, 1:] *= (beta[idxi, 0:1] + beta[idxj, 1:2]).unsqueeze(1)
     overlap_KAB_x[..., 1:, 0] *= (beta[idxi, 1:2] + beta[idxj, 0:1]).unsqueeze(1)

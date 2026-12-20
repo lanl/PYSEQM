@@ -1,9 +1,11 @@
 import torch
 
 from seqm.seqm_functions.anal_grad import (
+    _omx_pair_derivatives,
     omx_fd,
     omx_threebody_ortho_grad,
     overlap_der_finiteDiff,
+    overlap_der_raw,
     w_der,
     w_derivative_numerical,
 )
@@ -22,10 +24,13 @@ from seqm.seqm_functions.rcis_batch import (
     get_occ_virt,
     make_A_times_zvector_batched,
     makeA_pi_batched,
+    packone_batch,
     unpackone_batch,
 )
 
 from .constants import a0
+from .hcore import overlap_matrix_current_geometry
+from .omx_basis import select_om1_basis_payload
 from .omx_utils import OMX_METHODS, get_orbital_zetas
 
 
@@ -253,6 +258,98 @@ def _contract_mixed_transition_terms(mol, RI0, RJ0, w_x, dtype, device):
     return nac_cis.view(nmol, molsize, nbatch, 3).permute(0, 2, 1, 3)
 
 
+def _onsite_overlap_ket_derivative(mol):
+    """
+    Same-atom d<mu(R)|nu(R')>/dR'_k at R' = R, per Angstrom, shape (nmol * molsize,).
+    Only the s-p_k block is non-zero: Q[s, p_k] = c, Q[p_k, s] = -c. Zero for hydrogens and padding.
+    """
+    species = mol.species.reshape(-1)
+    real = species > 0
+    if mol.method in OMX_METHODS:
+        basis = mol.parameters["_omx_basis_data"]
+        idx = torch.arange(basis["exponents"].shape[0], device=mol.coordinates.device)
+        b = select_om1_basis_payload(basis, idx)
+        a_k, a_l = b["exponents"].unsqueeze(2), b["exponents"].unsqueeze(1)
+        g = a_k + a_l
+        c_real = (
+            b["coeff_s"].unsqueeze(2) * b["coeff_p"].unsqueeze(1) * (-a_k / g) * (torch.pi / g) ** 1.5
+        ).sum(dim=(1, 2))
+    else:
+        zs, zp = mol.parameters["zeta_s"], mol.parameters["zeta_p"]
+        n = mol.const.qn_int[species[real]].to(zs.dtype)
+        lgamma = torch.lgamma
+
+        def norm(zeta):
+            return (2.0 * zeta) ** (n + 0.5) / torch.exp(0.5 * lgamma(2.0 * n + 1.0))
+
+        z = zs + zp
+        radial = (n + 1.0) * torch.exp(lgamma(2.0 * n)) / z ** (2.0 * n)
+        radial = radial - zp * torch.exp(lgamma(2.0 * n + 1.0)) / z ** (2.0 * n + 1.0)
+        c_real = -(3.0**-0.5) * norm(zs) * norm(zp) * radial
+        c_real = torch.where(species[real] > 1, c_real, torch.zeros_like(c_real))
+    c = torch.zeros(species.numel(), dtype=c_real.dtype, device=c_real.device)
+    c[real] = c_real / a0  # per bohr -> per Angstrom
+    return c
+
+
+def _overlap_pair_derivative(mol, ortho_cache):
+    """Plain overlap derivative dS/dx of the pair blocks w.r.t. atom i, (npairs, 3, 4, 4), per Angstrom."""
+    if ortho_cache is not None:
+        return ortho_cache["S_x"]
+    Xij = mol.xij * mol.rij.unsqueeze(1) * a0
+    if mol.method in OMX_METHODS:
+        return _omx_pair_derivatives(
+            mol, Xij, mol.ni, mol.nj, mol.idxi, mol.idxj, mol.method, with_pair=False, with_overlap=True
+        )["S"]
+    S_x = torch.zeros((mol.rij.shape[0], 3, 4, 4), dtype=Xij.dtype, device=Xij.device)
+    zetas, zetap = get_orbital_zetas(mol.parameters, mol.method)
+    zeta = torch.stack((zetas, zetap), dim=1)
+    overlap_der_raw(S_x, mol.idxi, mol.idxj, mol.rij, Xij, mol.ni, mol.nj, zeta, mol.const.qn_int)
+    return S_x
+
+
+def _overlap_eigensystem(mol, nHeavy, nHydro, norb):
+    """sqrt(eigenvalues) and eigenvectors of the packed AO overlap S."""
+    S = packone_batch(overlap_matrix_current_geometry(mol), 4 * nHeavy, nHydro, norb)
+    s, U = torch.linalg.eigh(0.5 * (S + S.mT))
+    return torch.sqrt(s), U
+
+
+def _antisym_overlap_derivative_term(
+    mol, rs, U, S_x, c_onsite, v_i, v_j, o_i, o_j, nmol, molsize, nHeavy, nHydro
+):
+    """
+    sum_{mu nu} D^IJ_{mu nu} Q^A_{mu nu}, with D^IJ = v_I v_J^T + o_I o_J^T and Q^A = d/dR'_A of
+    S_o(R,R') = S(R)^-1/2 S(R,R') S(R')^-1/2.  Q = X S_A X + [S^(1/2), dX]/2 with X = S^-1/2 and
+    S_A = (S_R - S_L)/2 (S_x = S_L + S_R); Q = S_A if S = 1. Returns (nmol, nbatch, molsize, 3).
+    """
+    nbatch, norb = v_i.shape[1], U.shape[-1]
+    size_full = 4 * molsize
+
+    # Eigenbasis of S: E = X D X pairs with S_R; W (the S^(1/2) dX part) pairs with S_x
+    Um = U.unsqueeze(1)
+    ra, rb = rs.unsqueeze(2).unsqueeze(1), rs.unsqueeze(1).unsqueeze(1)
+    Dt = Um.mT @ (v_i @ v_j.mT + o_i @ o_j.mT) @ Um
+    E, W = (Um @ T @ Um.mT for T in (Dt / (ra * rb), -Dt / (rb * (ra + rb))))
+
+    def atom_blocks(T):
+        full = unpackone_batch(T.reshape(nmol * nbatch, norb, norb), 4 * nHeavy, nHydro, size_full)
+        return _ao4_nac(full.view(nmol, nbatch, size_full, size_full), nmol, nbatch, molsize)
+
+    E4, W4 = atom_blocks(E), atom_blocks(W)
+    pair_W = torch.einsum("pbmn,pkmn->pbk", W4[mol.mask] + W4[mol.mask_l].mT, S_x)
+    to_i = pair_W + torch.einsum("pbmn,pkmn->pbk", E4[mol.mask_l].mT, S_x)
+    to_j = -pair_W - torch.einsum("pbmn,pkmn->pbk", E4[mol.mask], S_x)
+
+    out = torch.zeros(nmol * molsize, nbatch, 3, dtype=Dt.dtype, device=Dt.device)
+    out.index_add_(0, mol.idxi, to_i)
+    out.index_add_(0, mol.idxj, to_j)
+
+    E_aa = E4[mol.maskd]
+    out += c_onsite.view(-1, 1, 1) * (E_aa[..., 0, 1:] - E_aa[..., 1:, 0])
+    return out.view(nmol, molsize, nbatch, 3).permute(0, 2, 1, 3)
+
+
 def _ao4_nac(T, nmol: int, nbatch: int, molsize: int):
     return (
         T.reshape(nmol, nbatch, molsize, 4, molsize, 4)
@@ -324,11 +421,15 @@ def calc_nac(
     w=None,
     e_mo=None,
     zvec_tolerance=1e-6,
+    etf_corrected=True,
     **kwargs,
 ):
     """
     amp: tensor of CIS amplitudes of shape [nmol, nroots, nov].
     state_pairs: iterable of 1-based (state1, state2) pairs.
+
+    etf_corrected: True (default, used for surface hopping) gives the ETF-corrected NAC. False adds the
+    antisymmetric overlap-derivative term D_IJ . S_A^x, giving the full d/dR' <I(R)|J(R')>; s,p methods only.
 
     Returns a tensor with shape [nmol, len(state_pairs), molsize, 3], ordered like state_pairs.
     """
@@ -340,6 +441,8 @@ def calc_nac(
         raise NotImplementedError(
             "Nonadiabatic coupling vecotrs not yet implemented for RPA. Use CIS instead."
         )
+    if not etf_corrected and mol.has_d:
+        raise NotImplementedError("etf_corrected=False is not implemented for d orbitals.")
     if include_response_terms and (w is None or e_mo is None):
         raise ValueError("include_response_terms=True requires w and e_mo.")
     device = amp.device
@@ -378,6 +481,12 @@ def calc_nac(
     size_full = molsize * 4
     pair_batch_size = max(1, int(pair_batch_size))
     nac_cis = torch.empty((nmol, n_state_pairs, molsize, 3), dtype=dtype, device=device)
+    antisym_term = None
+    if not etf_corrected:
+        antisym_term = torch.empty_like(nac_cis)
+        S_x = _overlap_pair_derivative(mol, ortho_cache)
+        rs, U = _overlap_eigensystem(mol, nHeavy, nHydro, int(mol.norb[0].item()))
+        c_onsite = _onsite_overlap_ket_derivative(mol)
 
     for start in range(0, n_state_pairs, pair_batch_size):
         stop = min(start + pair_batch_size, n_state_pairs)
@@ -391,6 +500,10 @@ def calc_nac(
         v_j = torch.einsum("Nma,Nbia->Nbmi", Cvirt, amp_j)
         o_i = torch.einsum("Nmi,Nbia->Nbma", Cocc, amp_i)
         o_j = torch.einsum("Nmi,Nbia->Nbma", Cocc, amp_j)
+        if not etf_corrected:
+            antisym_term[:, start:stop] = _antisym_overlap_derivative_term(
+                mol, rs, U, S_x, c_onsite, v_i, v_j, o_i, o_j, nmol, molsize, nHeavy, nHydro
+            )
         Bij_chunk = torch.matmul(v_i, v_j.transpose(-1, -2)) - torch.matmul(o_i, o_j.transpose(-1, -2))
         Bij_chunk = 0.5 * (Bij_chunk + Bij_chunk.transpose(-1, -2))
 
@@ -451,6 +564,8 @@ def calc_nac(
 
     denom = e_exc[:, state_j] - e_exc[:, state_i]
     nac_cis = nac_cis / denom[:, :, None, None]
+    if antisym_term is not None:
+        nac_cis = nac_cis + antisym_term  # not divided by the gap
     # Preserve the sign correction for callers that pass reversed state pairs.
     nac_cis = nac_cis * pair_sign.view(1, n_state_pairs, 1, 1)
     return nac_cis
