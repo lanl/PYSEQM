@@ -1599,9 +1599,15 @@ class SurfaceHoppingDynamics(NonadiabaticDynamicsBase):
                 )
 
         if accepted_mask.any() or active_crossed:
+            acc_kick = molecule.acc  # rebound, not modified, by the update below
             self._recompute_active_force(molecule)
             with torch.no_grad():
                 molecule.acc = molecule.force * molecule.mass_inverse * CONSTANTS.ACC_SCALE
+                if active_crossed:
+                    # Replace the closing half-kick's force (old state index) with the relabeled state's force.
+                    molecule.velocities[active_swapped] += (
+                        0.5 * self.timestep * (molecule.acc[active_swapped] - acc_kick[active_swapped])
+                    )
 
         idx = self._get_arange(nmol, device=device)
         active_idx = self._active_states
