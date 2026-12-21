@@ -84,3 +84,19 @@ def test_analytic_force_matches_autodiff(method, name):
     autodiff = run(method, species, xyz, scf_backward=1).force
     analytic = run(method, species, xyz, analytical_gradient=[True]).force
     torch.testing.assert_close(autodiff, analytic, rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize("grad_kwargs", [{"scf_backward": 1}, {"analytical_gradient": [True]}])
+def test_force_for_pair_along_negative_x_matches_finite_difference(grad_kwargs):
+    # O-H bond exactly along -x hits the antipodal branch of rotate_with_quaternion
+    xyz = np.array([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.3]])
+    force = run("AM1", [8, 1, 1], xyz, **grad_kwargs).force[0]
+    h, fd = 1e-4, np.zeros((3, 3))
+    for i in range(3):
+        for k in range(3):
+            d = np.zeros((3, 3))
+            d[i, k] = h
+            ep = float(run("AM1", [8, 1, 1], xyz + d).Etot)
+            em = float(run("AM1", [8, 1, 1], xyz - d).Etot)
+            fd[i, k] = -(ep - em) / (2 * h)
+    np.testing.assert_allclose(force.detach().numpy(), fd, atol=1e-4)

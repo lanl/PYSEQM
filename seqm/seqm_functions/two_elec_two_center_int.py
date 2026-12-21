@@ -895,7 +895,8 @@ def rotate_with_quaternion(v,calculate_gradient=False):
     rot[..., 1, 0] = -vy
     rot[..., 1, 1] = 1 - A
     rot[..., 1, 2] = -C
-    rot[..., 2, 0] = -vz
+    # at v = -x the z flip diag(-1,-1,1) gives +vz here (and in dRdv below)
+    rot[..., 2, 0] = torch.where(at_antipode, vz, -vz)
     rot[..., 2, 1] = -C
     rot[..., 2, 2] = 1 - B
 
@@ -922,7 +923,7 @@ def rotate_with_quaternion(v,calculate_gradient=False):
     dRdv[:, :, 1, 0] = -eye[1].expand(n, 3)
     dRdv[:, :, 1, 1] = -dA
     dRdv[:, :, 1, 2] = -dC
-    dRdv[:, :, 2, 0] = -eye[2].expand(n, 3)
+    dRdv[:, :, 2, 0] = torch.where(at_antipode[:, None], eye[2], -eye[2])
     dRdv[:, :, 2, 1] = -dC
     dRdv[:, :, 2, 2] = -dB
 
