@@ -27,6 +27,9 @@ Engines available
 - ``Molecular_Dynamics_GLE`` — MD with a quantum thermostat using generalized-Langevin
   equation that approximately includes zero-point energy of vibrational modes
 
+- ``XL_BOMD_GLE`` — the same GLE thermostat combined with extended-Lagrangian BOMD
+  (see :ref:`xl-bomd-gle`).
+
 All engines share the **same output system** (console, XYZ trajectory, and an
 HDF5 file **per molecule**) and the **same checkpoint/restart mechanism**.
 
@@ -551,6 +554,29 @@ this effect but does not eliminate it.
 The accuracy of the resulting distributions is therefore system
 dependent, particularly for highly flexible or strongly anharmonic
 molecules.
+
+.. _xl-bomd-gle:
+
+XL-BOMD with the GLE thermostat
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``XL_BOMD_GLE`` applies the same thermostat inside extended-Lagrangian BOMD
+(``XL_BOMD``), so the SCF is replaced by the XL-BOMD density propagation. This will be faster than Molecular_Dynamics_GLE. It
+accepts all ``Molecular_Dynamics_GLE`` arguments plus ``xl_bomd_params``:
+
+.. code-block:: python
+
+   from seqm.MolecularDynamics import XL_BOMD_GLE
+
+   md = XL_BOMD_GLE(
+       seqm_parameters=seqm_parameters,
+       xl_bomd_params={"k": 5},
+       Temp=300.0,
+       timestep=0.25,
+       output=output,
+   ).to(device)
+
+   md.run(molecule, steps=20000, remove_com=('linear', 100))
 
 References
 ~~~~~~~~~~

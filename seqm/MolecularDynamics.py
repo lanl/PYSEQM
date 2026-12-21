@@ -1362,6 +1362,7 @@ class Molecular_Dynamics_Basic(torch.nn.Module):
             "Molecular_Dynamics_GLE": Molecular_Dynamics_GLE,
             "XL_BOMD": XL_BOMD,
             "KSA_XL_BOMD": KSA_XL_BOMD,
+            "XL_BOMD_GLE": XL_BOMD_GLE,
         }
 
         if md_type not in md_classes:
@@ -1372,17 +1373,18 @@ class Molecular_Dynamics_Basic(torch.nn.Module):
 
         if md_type in ("Molecular_Dynamics_Langevin", "XL_BOMD", "KSA_XL_BOMD"):
             kwargs["damp"] = ckpt["damp"]
-        if md_type in ("XL_BOMD", "KSA_XL_BOMD"):
+        is_xl = md_type in ("XL_BOMD", "KSA_XL_BOMD", "XL_BOMD_GLE")
+        is_gle = md_type in ("Molecular_Dynamics_GLE", "XL_BOMD_GLE")
+        if is_xl:
             kwargs["xl_bomd_params"] = ckpt["xl_bomd_params"]
-        if md_type == "Molecular_Dynamics_GLE":
-            gle = ckpt["gle"]
-            kwargs.update(A=gle["A"], C=gle["C"])
+        if is_gle:
+            kwargs.update(A=ckpt["gle"]["A"], C=ckpt["gle"]["C"])
 
         md = md_cls(**kwargs).to(device)
-        if md_type == "Molecular_Dynamics_GLE":
+        if is_gle:
             md._gle_restart = {"s": ckpt["gle"]["s"], "ethermo": ckpt["gle"]["ethermo"]}
 
-        if md_type in ("XL_BOMD", "KSA_XL_BOMD"):
+        if is_xl:
             xl = ckpt["xl_ctx"]
             Pt = xl["Pt"].to(device)
             es_amp_t = xl.get("es_amp_t")
@@ -1799,6 +1801,10 @@ class XL_BOMD(Molecular_Dynamics_Langevin):
         self.do_scf = False
         self.move_on_excited_state = False
 
+    @property
+    def _thermostatted(self):
+        return bool(self.damp)
+
     def set_dof(self, molecule, constraints=0.0):
         if self.damp is not None:
             constraints = 0.0
@@ -1832,7 +1838,7 @@ class XL_BOMD(Molecular_Dynamics_Langevin):
         if molecule.const.do_timing:
             t0 = time.time()
 
-        if self.damp:
+        if self._thermostatted:
             self._apply_langevin_thermostat(molecule)
 
         with torch.no_grad():
@@ -1894,7 +1900,7 @@ class XL_BOMD(Molecular_Dynamics_Langevin):
             molecule.acc = molecule.force * molecule.mass_inverse * CONSTANTS.ACC_SCALE
             molecule.velocities.add_(0.5 * molecule.acc * dt)
 
-        if self.damp:
+        if self._thermostatted:
             self._apply_langevin_thermostat(molecule)
 
         if molecule.const.do_timing:
@@ -1994,6 +2000,16 @@ class XL_BOMD(Molecular_Dynamics_Langevin):
                 es_amp_t = es_amp.unsqueeze(0).expand((self.m,) + es_amp.shape).clone()
                 ctx.update(es_amp=es_amp, es_amp_t=es_amp_t)
             self._xl_ctx = ctx
+
+
+class XL_BOMD_GLE(Molecular_Dynamics_GLE, XL_BOMD):
+    """XL-BOMD with the GLE thermostat. Takes the ``Molecular_Dynamics_GLE`` arguments plus ``xl_bomd_params``."""
+
+    _thermostatted = True
+
+    def set_dof(self, molecule, constraints=0.0):
+        # As for Langevin, the thermostat acts on all 3N degrees of freedom.
+        self.n_dof = 3.0 * molecule.num_atoms
 
 
 class KSA_XL_BOMD(XL_BOMD):

@@ -146,3 +146,19 @@ def test_padded_atoms_do_not_feed_ethermo():
     pad = mass.squeeze(-1) == 0
     assert torch.all(mol.velocities[pad] == 0) and torch.all(md._gle_p[:, pad] == 0)
     assert md.ethermo[1] == 0.0 and md.ethermo[0] != 0.0
+
+
+def test_xl_bomd_gle_checkpoint_resume(batch_molecule_data, device, tmp_path):
+    from seqm.MolecularDynamics import XL_BOMD_GLE
+
+    from .test_md_checkpoint_resume import _compare_runs, _run_checkpoint_resume, _run_continuous
+
+    species, coordinates = batch_molecule_data
+    params = _seqm_parameters("AM1")
+    kw = dict(A=A0, C=C0, A_units="1/ps", xl_bomd_params={"k": 5})
+    args = lambda: (XL_BOMD_GLE, params, device, species.clone(), coordinates.clone())  # runs mutate inputs
+    cont = _run_continuous(*args(), str(tmp_path / "c"), [0, 1], 6, **kw)
+    res = _run_checkpoint_resume(*args(), str(tmp_path / "r"), [0, 1], 6, 3, **kw)
+    _compare_runs(cont, res, 6)
+    ckpt = torch.load(str(tmp_path / "r.restart.pt"), weights_only=False)
+    assert ckpt["MD_type"] == "XL_BOMD_GLE" and ckpt["gle"]["s"].shape[0] == 1 and "xl_ctx" in ckpt
