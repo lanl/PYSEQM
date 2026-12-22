@@ -19,7 +19,7 @@ from .two_elec_two_center_int import (
     local_xh_integral_vector,
     pair_rotation_matrix_derivative,
     rotate_sp_local,
-    rotate_with_quaternion,
+    rotate_to_bond_frame,
     two_elec_two_center_local_sp,
 )
 
@@ -1045,7 +1045,7 @@ def der_TETCILF(
 
     # v = -xij
     # v.requires_grad_()
-    # rot = rotate_with_quaternion(v)
+    # rot = rotate_to_bond_frame(v)
     # rot_der = torch.zeros(r0.shape[0], 3, 3, 3, device=device, dtype=dtype)
     # for j in range(3):
     #     # build a batched “direction” d with 1’s in coordinate j
@@ -1053,13 +1053,13 @@ def der_TETCILF(
     #     d[:, j] = 1.0
     #
     #     # jvp returns (r, dr) where dr = (∂r/∂v) ⋅ d, shape = (n,3,3)
-    #     _, dr = jvp(rotate_with_quaternion, (v,), (d,), create_graph=True)
+    #     _, dr = jvp(rotate_to_bond_frame, (v,), (d,), create_graph=True)
     #
     #     # dr[i,a,b] == ∂r[i,a,b] / ∂v[i,j]
     #     rot_der[:, j, :, :] = dr
 
     v = -xij
-    rot, rot_der = rotate_with_quaternion(v, calculate_gradient=True)
+    rot, rot_der = rotate_to_bond_frame(v, calculate_gradient=True)
 
     # rot_der is dR/dv. But I want dR/dx (x are components of -Xij). We have, dR_ij/dx_a = \sum_b dR_ij/dv_b * dv_b/dx_a
     # We first need the Jacobian J, where J_ba = dv_b/dx_a.

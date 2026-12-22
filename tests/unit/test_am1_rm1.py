@@ -88,7 +88,7 @@ def test_analytic_force_matches_autodiff(method, name):
 
 @pytest.mark.parametrize("grad_kwargs", [{"scf_backward": 1}, {"analytical_gradient": [True]}])
 def test_force_for_pair_along_negative_x_matches_finite_difference(grad_kwargs):
-    # O-H bond exactly along -x hits the antipodal branch of rotate_with_quaternion
+    # O-H bond exactly along -x
     xyz = np.array([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.3]])
     force = run("AM1", [8, 1, 1], xyz, **grad_kwargs).force[0]
     h, fd = 1e-4, np.zeros((3, 3))

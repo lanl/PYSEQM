@@ -9,7 +9,7 @@ from .om1_overlap import (
 from .om1_pair_backend import atom_gaussian_data, omx_pair_local_terms, omx_rotate_local_terms
 from .omx_basis import select_om1_basis_payload
 from .omx_utils import blocks_to_dense, dense_to_blocks, omx_pair_params
-from .two_elec_two_center_int import rotate_with_quaternion
+from .two_elec_two_center_int import rotate_to_bond_frame
 
 _OMX_HCORE_CONFIG = {
     "OM1": {"use_cor": False, "direct_resonance": True},
@@ -36,7 +36,7 @@ def _pair_radial(molecule, idxi, idxj, ni, nj, rij):
 
 def pair_directions(xij):
     """Direction-only ingredients: the rotation to the diatomic frame."""
-    rot = rotate_with_quaternion(xij)
+    rot = rotate_to_bond_frame(xij)
     rot_t = rot.transpose(1, 2)
     return {"rot": rot, "rot_t": rot_t, "direction": rot_t[:, :, 0]}
 

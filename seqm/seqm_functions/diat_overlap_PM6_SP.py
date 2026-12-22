@@ -4,7 +4,7 @@ import torch as th
 
 from seqm.utils.torch_compile import optional_compile_function
 
-from .two_elec_two_center_int import rotate_with_quaternion
+from .two_elec_two_center_int import rotate_to_bond_frame
 
 _set_dispatch = None
 
@@ -49,7 +49,7 @@ def diatom_overlap_local_terms(ni, nj, rij, zeta_a, zeta_b, qn_int):
     # output di: overlap matrix between AOs from atom i an j, shape (npairs, 4,4)
     # 0,1,2,3: sigma, px, py, pz
 
-    # I'm doing rotations with quaternions so don't need the below
+    # not needed, the rotation uses the bond frame
     # xy = th.norm(xij[...,:2],dim=1)
     #
     #
@@ -381,7 +381,7 @@ def diatom_overlap_rotate(terms, xij):
     npairs = xij.shape[0]
     di = th.zeros((npairs, 4, 4), dtype=xij.dtype, device=xij.device)
 
-    rot = rotate_with_quaternion(xij)
+    rot = rotate_to_bond_frame(xij)
     rot = rot.transpose(1, 2)
 
     di[..., 0, 0] = S111

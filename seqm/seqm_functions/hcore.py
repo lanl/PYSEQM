@@ -236,9 +236,9 @@ def overlap_between_geometries(molecule, coords1, coords2):
         swap = ni < nj  # enforce ni >= nj as expected by overlap kernels
         x_use = torch.where(swap.unsqueeze(-1), -x_flat, x_flat)
         if is_omx:
-            from .two_elec_two_center_int import rotate_with_quaternion
+            from .two_elec_two_center_int import rotate_to_bond_frame
 
-            direction = rotate_with_quaternion(x_use).transpose(1, 2)[:, :, 0]
+            direction = rotate_to_bond_frame(x_use).transpose(1, 2)[:, :, 0]
             basis_i = select_om1_basis_payload(
                 basis_data, real_atom_lookup[torch.where(swap, flat_col, flat_row)]
             )
@@ -283,9 +283,9 @@ def overlap_matrix_current_geometry(molecule):
     if is_omx:
         pair_i = select_om1_basis_payload(basis_data, molecule.idxi)
         pair_j = select_om1_basis_payload(basis_data, molecule.idxj)
-        from .two_elec_two_center_int import rotate_with_quaternion
+        from .two_elec_two_center_int import rotate_to_bond_frame
 
-        direction = rotate_with_quaternion(molecule.xij).transpose(1, 2)[:, :, 0]
+        direction = rotate_to_bond_frame(molecule.xij).transpose(1, 2)[:, :, 0]
         pair_blocks = overlap_fn(molecule.xij, molecule.rij, direction, pair_i, pair_j)
     else:
         zeta = get_orbital_zeta_tensor(molecule.parameters, molecule.method, include_d=has_d)

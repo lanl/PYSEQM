@@ -30,7 +30,7 @@ def GenerateRotationMatrix(P):
     """
     Rotation of the two-center integrals from the local frame to the molecular frame, shape (npairs, 15, 45).
 
-    P (npairs, 3, 3) is the rotation matrix from ``rotate_with_quaternion(-xij)``: its rows are the bond direction
+    P (npairs, 3, 3) is the rotation matrix from ``rotate_to_bond_frame(-xij)``: its rows are the bond direction
     and two perpendicular axes, i.e. the local sigma, pi1, pi2 p orbitals. The 5x5 d-orbital rotation is derived
     from P, so no Euler angles (and no singularity along z) are needed.
     """

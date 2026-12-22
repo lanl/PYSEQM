@@ -297,7 +297,7 @@ def two_elec_two_center_local_sp(const, idxi, idxj, ni, nj, rij, Z, zetas, zetap
 
 def rotate_sp_local(local, tore, ni, nj, xij):
     """Rotate ``two_elec_two_center_local_sp`` integrals to the molecular frame: ``w`` (10x10), ``e1b``, ``e2a``."""
-    e1b, e2a, wXH, w = w_withquaternion(None, tore, ni, nj, xij, local["riXH"], local["ri"], local["wHH"])
+    e1b, e2a, wXH, w = w_in_bond_frame(None, tore, ni, nj, xij, local["riXH"], local["ri"], local["wHH"])
     HH = (ni == 1) & (nj == 1)
     XH = (ni > 1) & (nj == 1)
     XX = (ni > 1) & (nj > 1)
@@ -391,14 +391,14 @@ def rotate(ni,nj,xij,rij,tore,da,db, qa,qb, dpa, dpb, dsa, dsb, dda, ddb, rho0a,
            TETCILF(ni,nj,rij, tore, \
                 da, db, qa,qb, rho0aTMP,rho0b, rho1a,rho1b, rho2a,rho2b,themethod)
 
-    e1b, e2a, wXH, w = w_withquaternion(None,tore,ni, nj, xij, riXH, ri, wHH)
+    e1b, e2a, wXH, w = w_in_bond_frame(None,tore,ni, nj, xij, riXH, ri, wHH)
 
     if has_d:
         # only pairs with a d atom are rotated, so build the (15, 45) rotation matrices for those alone
         KK = YH | YX | YY
         dRotationMatrix = torch.zeros(xij.shape[0], 15, 45, dtype=dtype, device=device)
         if KK.any():
-            dRotationMatrix[KK] = GenerateRotationMatrix(rotate_with_quaternion(-xij[KK]))
+            dRotationMatrix[KK] = GenerateRotationMatrix(rotate_to_bond_frame(-xij[KK]))
 
         riYH, riYX, riYY, coreYH, coreYX, coreYY = \
                 TETCILFDO(ni,nj,rij, tore, \
@@ -725,7 +725,7 @@ def binom(a, b):
 
       return k 
 
-def w_withquaternion(mol, tore, ni, nj, xij, riXH, ri, wHH):
+def w_in_bond_frame(mol, tore, ni, nj, xij, riXH, ri, wHH):
     HH = (ni == 1) & (nj == 1)
     XH = (ni > 1) & (nj == 1)
     XX = (ni > 1) & (nj > 1)
@@ -858,73 +858,40 @@ def _rotate_sp_integrals_kernel(xij_xh, xij_xx, riXH, ri):
     local = local_sp_integral_matrix(ri)
     local_xh = local_xh_integral_vector(riXH)
 
-    transform = _pair_rotation_matrix(rotate_with_quaternion(-xij_xx))
+    transform = _pair_rotation_matrix(rotate_to_bond_frame(-xij_xx))
     w = block_sandwich(transform, local, transform)
 
-    transform_xh = _pair_rotation_matrix(rotate_with_quaternion(-xij_xh))
+    transform_xh = _pair_rotation_matrix(rotate_to_bond_frame(-xij_xh))
     wXH = block_matvec(transform_xh, local_xh)
     return wXH, w.reshape(-1, 100)
 
 
-def rotate_with_quaternion(v,calculate_gradient=False):
-    '''
-    give a tenosr v of unit vectors, returns the 
-    rotation matrix that rotates the vectors to the
-    x-axis (1,0,0)
-    '''
-    n, device, dtype = v.shape[0], v.device, v.dtype
-    vx, vy, vz = v[..., 0], v[..., 1], v[..., 2]
+def rotate_to_bond_frame(v, calculate_gradient=False):
+    """Rotation matrices (n, 3, 3) whose rows are the unit vector v and two perpendicular axes (right-handed).
 
-    # 1 + v_x, written without cancellation for v_x < 0
-    tr2 = vy * vy + vz * vz
-    neg = vx < 0
-    one_minus_vx = torch.where(neg, 1.0 - vx, torch.ones_like(vx))  # finite at v = +x for the unselected branch
-    w = torch.where(neg, tr2 / one_minus_vx, 1.0 + vx)
+    The integrals are axially symmetric about the bond, so any perpendicular axes give the same energy. They are built
+    from the coordinate axis least aligned with v, so the frame is well conditioned for every direction. It jumps by a
+    rotation about v only where two components of v tie in magnitude, which leaves energies and derivatives unchanged.
 
-    # v = -k: the quaternion is zero; a 180 degree flip about z gives A = 2, B = C = 0
-    at_antipode = w == 0
-    w_safe = torch.where(at_antipode, torch.ones_like(w), w)
-    A = torch.where(at_antipode, torch.full_like(w, 2.0), vy * vy / w_safe)
-    B = vz * vz / w_safe
-    C = vy * vz / w_safe
-
-    rot = torch.empty((n, 3, 3), device=device, dtype=dtype)
-    rot[..., 0, 0] = vx
-    rot[..., 0, 1] = vy
-    rot[..., 0, 2] = vz
-    rot[..., 1, 0] = -vy
-    rot[..., 1, 1] = 1 - A
-    rot[..., 1, 2] = -C
-    # at v = -x the z flip diag(-1,-1,1) gives +vz here (and in dRdv below)
-    rot[..., 2, 0] = torch.where(at_antipode, vz, -vz)
-    rot[..., 2, 1] = -C
-    rot[..., 2, 2] = 1 - B
-
+    With calculate_gradient also returns dRdv[n, b, i, j] = d rot[n, i, j] / d v[n, b] for unit v.
+    """
+    axis = v.detach().abs().argmin(dim=1)
+    axis_unit = torch.nn.functional.one_hot(axis, 3).to(v.dtype)
+    v_axis = (axis_unit * v).sum(dim=1, keepdim=True)
+    e1 = axis_unit - v_axis * v
+    e1_norm = torch.sqrt((e1 * e1).sum(dim=1, keepdim=True))
+    e1 = e1 / e1_norm
+    rot = torch.stack((v, e1, torch.cross(v, e1, dim=1)), dim=1)
     if not calculate_gradient:
         return rot
 
-    # ∂w/∂v
-    dw = torch.zeros((n, 3), device=device, dtype=dtype)
-    dw[:, 0] = torch.where(neg, tr2 / one_minus_vx ** 2, torch.ones_like(vx))
-    dw[:, 1] = torch.where(neg, 2 * vy / one_minus_vx, torch.zeros_like(vx))
-    dw[:, 2] = torch.where(neg, 2 * vz / one_minus_vx, torch.zeros_like(vx))
+    # b indexes the component of v that is varied
+    eye = torch.eye(3, device=v.device, dtype=v.dtype).expand(v.shape[0], 3, 3)
+    de1 = (
+        -(v_axis / e1_norm)[:, None] * eye
+        - (axis_unit / e1_norm)[:, :, None] * v[:, None]
+        + ((v_axis * axis_unit - v_axis**2 * v) / e1_norm**2)[:, :, None] * e1[:, None]
+    )
+    de2 = torch.cross(eye, e1[:, None].expand_as(de1), dim=2) + torch.cross(v[:, None].expand_as(de1), de1, dim=2)
+    return rot, torch.stack((eye, de1, de2), dim=2)
 
-    # ∂A/∂v, ∂B/∂v, ∂C/∂v
-    eye = torch.eye(3, device=device, dtype=dtype)
-    dA = (2 * vy[:, None] * eye[1] - A[:, None] * dw) / w_safe[:, None]
-    dB = (2 * vz[:, None] * eye[2] - B[:, None] * dw) / w_safe[:, None]
-    dC = (vz[:, None] * eye[1] + vy[:, None] * eye[2] - C[:, None] * dw) / w_safe[:, None]
-
-    # dRdv[n, b, i, j] = ∂rot[n, i, j] / ∂v[n, b]
-    dRdv = torch.zeros((n, 3, 3, 3), device=device, dtype=dtype)
-    dRdv[:, :, 0, 0] = eye[0]
-    dRdv[:, :, 0, 1] = eye[1]
-    dRdv[:, :, 0, 2] = eye[2]
-    dRdv[:, :, 1, 0] = -eye[1].expand(n, 3)
-    dRdv[:, :, 1, 1] = -dA
-    dRdv[:, :, 1, 2] = -dC
-    dRdv[:, :, 2, 0] = torch.where(at_antipode[:, None], eye[2], -eye[2])
-    dRdv[:, :, 2, 1] = -dC
-    dRdv[:, :, 2, 2] = -dB
-
-    return rot, dRdv

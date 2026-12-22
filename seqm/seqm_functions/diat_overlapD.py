@@ -29,6 +29,7 @@ import numpy as np
 import torch as th
 
 from .RotationMatrixD import C_D_GLOBAL, M_D_GLOBAL, NORM_D_GLOBAL
+from .two_elec_two_center_int import rotate_to_bond_frame
 
 _NMAX = 6  # largest principal quantum number supported
 _NPOLY = 2 * _NMAX + 2  # A_i, B_j are needed for i, j = 0 .. n_a + n_b + 1 <= 13
@@ -163,18 +164,8 @@ def _b_integrals(beta):
 # rotation to the molecular frame
 # ---------------------------------------------------------------------------
 def _bond_frame(u):
-    """Right-handed orthonormal frame (e1, e2, u) as columns, shape (npairs, 3, 3).
-
-    e1 is built from the coordinate axis least aligned with u (chosen without
-    gradient), so the frame is well conditioned for every bond direction.  The
-    overlap does not depend on the choice of e1, e2.
-    """
-    axis = u.detach().abs().argmin(dim=1)
-    h = th.nn.functional.one_hot(axis, 3).to(u.dtype)
-    e1 = h - (h * u).sum(dim=1, keepdim=True) * u
-    e1 = e1 / th.sqrt((e1 * e1).sum(dim=1, keepdim=True))
-    e2 = th.cross(u, e1, dim=1)
-    return th.stack([e1, e2, u], dim=2)
+    """Right-handed orthonormal frame (e1, e2, u) as columns, shape (npairs, 3, 3), from ``rotate_to_bond_frame``."""
+    return rotate_to_bond_frame(u).transpose(1, 2)[:, :, [1, 2, 0]]
 
 
 def _rotation_matrices(frame, nbf):
