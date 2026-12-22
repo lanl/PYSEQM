@@ -83,6 +83,8 @@ class _ImplicitRCISBackward(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_evals, grad_amplitudes):
+        if torch.is_grad_enabled():
+            return _differentiable_backward(ctx, grad_evals, grad_amplitudes)
         evals, amplitudes, nroots_target, valid_mask, precond_diag, *inputs = ctx.saved_tensors
         active_roots = _active_root_mask(nroots_target)
         grad_evals = _zero_if_none(grad_evals, evals) * active_roots
@@ -125,6 +127,55 @@ class _ImplicitRCISBackward(torch.autograd.Function):
         grad_iter = iter(gradients)
         input_grads = [next(grad_iter) if tensor.requires_grad else None for tensor in inputs]
         return (None,) * (len(ctx.needs_input_grad) - len(inputs)) + tuple(input_grads)
+
+
+def _differentiable_backward(ctx, grad_evals, grad_amplitudes):
+    """Backward under create_graph=True, for a cotangent on the excitation energies only.
+
+    The first-order backward detaches the inputs and amplitudes, so under create_graph its result is a
+    constant so second derivatives through the CIS energies are wrong (e.g. parameter
+    gradients of excited-state forces). For an energy cotangent g the gradient is,
+    g X^T (dA/dtheta) X. Here X is re-attached through the implicit Function and
+    X^T A(t) X is differentiated w.r.t. an alias t of each input only, with create_graph=True, so the
+    result carries X^T d2A X through t and 2 X^T dA dX through X: the exact second derivative, without
+    second derivatives of X.
+
+    Cotangents on the amplitudes would need the derivative of the adjoint solve itself. A warning is issued when gradients are being tracked on the amplitudes.
+    """
+    if grad_amplitudes is not None and bool(grad_amplitudes.detach().abs().any()):
+        warnings.warn(
+            "RCIS: create_graph backward with a gradient on the CIS amplitudes is only first-order "
+            "differentiable; higher derivatives through the amplitudes will be wrong.",
+            RuntimeWarning,
+        )
+        with torch.no_grad():
+            return _ImplicitRCISBackward.backward(ctx, grad_evals, grad_amplitudes)
+    evals, amplitudes, nroots_target, valid_mask, precond_diag, *inputs = ctx.saved_tensors
+    active_roots = _active_root_mask(nroots_target)
+    grad_evals = _zero_if_none(grad_evals, evals) * active_roots
+    # As in the first-order backward, apply A only to the roots that receive a gradient.
+    root_indices, selected_lanes = _selected_root_indices(grad_evals.detach() != 0.0)
+    if root_indices is None:
+        return (None,) * len(ctx.needs_input_grad)
+    vectors = _ImplicitRCISBackward.apply(
+        ctx.response_builder,
+        ctx.root_tol,
+        evals.detach(),
+        amplitudes.detach(),
+        nroots_target,
+        valid_mask,
+        precond_diag,
+        *inputs,
+    )[1]
+    vectors = _gather_root_vectors(vectors * valid_mask.unsqueeze(1), root_indices, selected_lanes)
+    grad_evals = torch.gather(grad_evals, 1, root_indices) * selected_lanes
+    aliases = [tensor.view_as(tensor) if tensor.requires_grad else tensor for tensor in inputs]
+    apply = ctx.response_builder(*aliases)
+    scalar = torch.sum(grad_evals * torch.sum(vectors * apply(vectors), dim=-1))
+    wanted = [alias for alias, tensor in zip(aliases, inputs) if tensor.requires_grad]
+    gradients = iter(torch.autograd.grad(scalar, wanted, create_graph=True, allow_unused=True))
+    input_grads = [next(gradients) if tensor.requires_grad else None for tensor in inputs]
+    return (None,) * (len(ctx.needs_input_grad) - len(inputs)) + tuple(input_grads)
 
 
 def _solve_adjoint(apply, grad_amplitudes, amplitudes, evals, nroots_target, valid_mask, diagonal, root_tol):
