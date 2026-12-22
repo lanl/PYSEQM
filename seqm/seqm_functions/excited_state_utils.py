@@ -8,7 +8,7 @@ def gather_new_subspace(V, vstart, vend, done=None):
     """Gather newly added rows, padding only when batch subspaces differ."""
     delta = vend - vstart
     if done is not None:
-        delta[done] = 0
+        delta = delta.masked_fill(done, 0)
     max_v = int(delta.max().item())
     if max_v == 0:
         return None, None, None, None
@@ -18,11 +18,12 @@ def gather_new_subspace(V, vstart, vend, done=None):
     abs_idx = rel_idx + vstart.unsqueeze(1)
     batch_idx = torch.arange(nmol, device=V.device).unsqueeze(1).expand(-1, max_v)
     mask = rel_idx < delta.unsqueeze(1)
-    if nmol == 1 or bool(torch.all(mask).item()):
+    rows, cols = mask.nonzero(as_tuple=True)
+    if rows.numel() == mask.numel():
         return V[batch_idx, abs_idx, :], batch_idx, abs_idx, None
 
     gathered = torch.zeros(nmol, max_v, V.shape[-1], dtype=V.dtype, device=V.device)
-    gathered[mask] = V[batch_idx[mask], abs_idx[mask], :]
+    gathered[rows, cols] = V[rows, abs_idx[rows, cols], :]
     return gathered, batch_idx, abs_idx, mask
 
 
@@ -31,7 +32,8 @@ def scatter_new_subspace(destination, values, batch_idx, abs_idx, mask):
     if mask is None:
         destination[batch_idx, abs_idx, :] = values
     else:
-        destination[batch_idx[mask], abs_idx[mask], :] = values[mask]
+        rows, cols = mask.nonzero(as_tuple=True)
+        destination[rows, abs_idx[rows, cols], :] = values[rows, cols]
 
 
 def update_subspace_status(
@@ -47,8 +49,8 @@ def update_subspace_status(
     """Record convergence and identify subspaces that need collapse."""
     molecule_converged = roots_not_converged.sum(dim=1) == 0
     done_this_iteration = (~done) & molecule_converged
-    done[done_this_iteration] = True
-    n_iters[done_this_iteration] = iteration
+    done |= done_this_iteration
+    n_iters.masked_fill_(done_this_iteration, iteration)
     collapse_condition = (vectors_per_root * roots_not_converged.sum(dim=1) + vend > max_subspace_size) & (
         max_subspace_size != full_space_size
     )

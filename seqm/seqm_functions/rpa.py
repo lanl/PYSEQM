@@ -103,9 +103,11 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
         scatter_new_subspace(space.AV, AV_batch, batch_idx, abs_idx, mask)
         scatter_new_subspace(space.BV, BV_batch, batch_idx, abs_idx, mask)
 
+        active = torch.nonzero(~done).squeeze(1)
+        active_h = active.tolist()
         # A and B are symmetric: project only the new columns and mirror them into the new rows.
         # Entries beyond vend must stay zero because rpa_subspace_eig relies on that padding.
-        for i in torch.nonzero(~done).squeeze(1).tolist():
+        for i in active_h:
             if rebuild[i]:
                 space.A[i].zero_()
                 space.B[i].zero_()
@@ -124,7 +126,7 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
         davidson_iter = davidson_iter + 1
         # Diagonalize the subspace hamiltonian
         zero_pad = vend_max - vend  # Zero-padding for molecules with smaller subspaces
-        X, Y = rpa_subspace_eig(ApB, AmB, nroots, zero_pad, e_val_n, done)
+        X, Y = rpa_subspace_eig(ApB, AmB, nroots, zero_pad, e_val_n, active)
 
         amplitude_X, amplitude_Y, resid_norm, correction_directionR, correction_directionL = calc_rpa_residue(
             space.AV, space.BV, X, Y, space.V, vend_max, e_val_n
@@ -138,51 +140,47 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
 
         roots_not_converged = resid_norm > root_tol
 
-        n_new = (2 * roots_not_converged.sum(1)).tolist()
-        space.reserve(max((v + n for v, n, d in zip(vend_h, n_new, done.tolist()) if not d), default=0))
-        mol_converged, done_this_loop, collapse_mask = update_subspace_status(
+        not_converged_h = roots_not_converged.tolist()
+        space.reserve(max((vend_h[i] + 2 * sum(not_converged_h[i]) for i in active_h), default=0))
+        _, _, collapse_mask = update_subspace_status(
             done, roots_not_converged, vend, space.max_rows, nov, davidson_iter, n_iters, vectors_per_root=2
         )
-        amplitude_store[0, done_this_loop] = amplitude_X[done_this_loop]
-        amplitude_store[1, done_this_loop] = amplitude_Y[done_this_loop]
+        finished = [i for i in active_h if not any(not_converged_h[i])]
+        amplitude_store[0, finished] = amplitude_X[finished]
+        amplitude_store[1, finished] = amplitude_Y[finished]
 
         # Collapse the subspace for those molecules whose subspace will exceed maxSubspacesize
-        if collapse_mask.sum() > 0:
+        mols_to_collapse = torch.nonzero(collapse_mask).squeeze(1).tolist()
+        if mols_to_collapse:
             # collapsing subspace means that the guess space will be reset to 2*nroots vectors. Following that, the roots that didn't converge this cycle
             # will also be added to the guess space. So we have to check if all these vectors will fit in
-            if torch.any(2 * roots_not_converged[collapse_mask].sum(dim=1) + 2 * nroots > space.max_rows):
+            if any(2 * sum(not_converged_h[i]) + 2 * nroots > space.max_rows for i in mols_to_collapse):
                 raise Exception("Insufficient memory to perform subspace expansion following collapse")
 
-            mols_to_collapse = torch.nonzero(collapse_mask).squeeze(1)
-            XY_ = torch.cat((X[collapse_mask], Y[collapse_mask]), dim=2)
+            XY_ = torch.cat((X[mols_to_collapse], Y[mols_to_collapse]), dim=2)
             XY_, _ = torch.linalg.qr(XY_, mode="reduced")
             # XY_ only has rows for the collapsing molecules
-            for k, i in enumerate(mols_to_collapse.tolist()):
+            for k, i in enumerate(mols_to_collapse):
                 vend_i = vend_h[i]
                 rotation = XY_[k, :vend_i]
                 space.V[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, space.V[i, :vend_i, :])
                 space.AV[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, space.AV[i, :vend_i, :])
                 space.BV[i, : 2 * nroots, :] = torch.einsum("vr,vo->ro", rotation, space.BV[i, :vend_i, :])
-            space.V[collapse_mask, 2 * nroots :] = 0
-            space.AV[collapse_mask, 2 * nroots :] = 0
-            space.BV[collapse_mask, 2 * nroots :] = 0
-            vstart[collapse_mask] = 0
-            vend[collapse_mask] = 2 * nroots
-            n_collapses[collapse_mask] += 1
-            for i in mols_to_collapse.tolist():
+            space.V[mols_to_collapse, 2 * nroots :] = 0
+            space.AV[mols_to_collapse, 2 * nroots :] = 0
+            space.BV[mols_to_collapse, 2 * nroots :] = 0
+            vstart[mols_to_collapse] = 0
+            vend[mols_to_collapse] = 2 * nroots
+            n_collapses[mols_to_collapse] += 1
+            for i in mols_to_collapse:
                 vstart_h[i], vend_h[i], rebuild[i] = 0, 2 * nroots, True
 
-        # Orthogonalize the residual vectors for molecules
-        orthogonalize_mask = (~done) & (~mol_converged)  # & (~collapse_condition)
-        mols_to_ortho = torch.nonzero(orthogonalize_mask).squeeze(1)
-        for i in mols_to_ortho.tolist():
-            # newsubspace = correction_direction[i,roots_not_converged[i],:]
-            # newsubspace = torch.cat((correction_directionR[i,roots_not_converged[i],:],correction_directionL[i,roots_not_converged[i],:]),dim=0)
-
+        # Orthogonalize the residual vectors of the molecules that are not converged
+        for i in (i for i in active_h if any(not_converged_h[i])):
             vstart_h[i] = vend_h[i]
-            newsubspace = correction_directionR[i, roots_not_converged[i], :]
+            newsubspace = correction_directionR[i, not_converged_h[i], :]
             vend_h[i] = orthogonalize_to_current_subspace(space.V[i], newsubspace, vend_h[i], vector_tol)
-            newsubspace = correction_directionL[i, roots_not_converged[i], :]
+            newsubspace = correction_directionL[i, not_converged_h[i], :]
             vend_h[i] = orthogonalize_to_current_subspace(space.V[i], newsubspace, vend_h[i], vector_tol)
             vstart[i], vend[i] = vstart_h[i], vend_h[i]
             if vend_h[i] - vstart_h[i] == 0:
@@ -220,22 +218,18 @@ def rpa(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=None):
     return e_val_n, amplitude_store
 
 
-def make_sqrt_mat(H):
-    eigenvalues, eigenvectors = torch.linalg.eigh(H)
-    # FIXME: Might fail in batch mode when some eigenvalues will be zero, take care of it
-    if torch.any(eigenvalues < 0.0):
-        raise Exception("A-B matrix has negative eigenvalues, cannot compute sqrt of A-B matrix")
-    sqrt_eigenvalues = torch.sqrt(eigenvalues)
-    sqrtH = eigenvectors @ torch.diag_embed(sqrt_eigenvalues) @ eigenvectors.transpose(1, 2)
-    return sqrtH, eigenvectors, eigenvalues
+def rpa_subspace_eig(ApB, AmB, nroots, zero_pad, e_val_n, active):
+    ApB_act, AmB_act, pad = ApB[active], AmB[active], zero_pad[active]
+    # (A-B)(A+B)(X+Y) = w^2 (X+Y); with A-B = F F^T this is F^T (A+B) F r = w^2 r, X+Y = F r
+    n = AmB.shape[-1]
+    padded = torch.arange(n, device=AmB.device) >= (n - pad).unsqueeze(1)
+    # unit diagonal on the zero padding makes A-B factorizable; A+B is zero there, so the padded eigenvalues are 0
+    AmB_factor, info = torch.linalg.cholesky_ex(AmB_act + torch.diag_embed(padded.to(AmB.dtype)))
+    if (info != 0).any():
+        raise Exception("A-B matrix is not positive definite, the SCF solution is likely not a minimum")
+    H = AmB_factor.transpose(1, 2) @ ApB_act @ AmB_factor
+    r_eval, r_evec = torch.linalg.eigh(H)
 
-
-def rpa_subspace_eig(ApB, AmB, nroots, zero_pad, e_val_n, done):
-    AmB_sqrt, _, _ = make_sqrt_mat(AmB[~done])
-    H = AmB_sqrt @ ApB[~done] @ AmB_sqrt
-    r_eval, r_evec = torch.linalg.eigh(H)  # find the eigenvalues and the eigenvectors
-
-    active_indices = torch.nonzero(~done, as_tuple=False).squeeze(1)
     negative_eigs = r_eval < 0.0
     bad_mask = negative_eigs.any(dim=1)
     if bad_mask.any():
@@ -245,7 +239,7 @@ def rpa_subspace_eig(ApB, AmB, nroots, zero_pad, e_val_n, done):
         for idx in bad_indices:
             ev_bad = r_eval[idx, negative_eigs[idx]]
             error_msgs.append(
-                f"For molecule {active_indices[idx] + 1} we have negative eigenvalues w^2 = {ev_bad.tolist()}. "
+                f"For molecule {active[idx] + 1} we have negative eigenvalues w^2 = {ev_bad.tolist()}. "
                 "This leads to imaginary roots. If the negative values are small, consider increasing SCF convergence tolerance; "
                 "if they are large, the SCF solution was likely not a minimum."
             )
@@ -253,38 +247,25 @@ def rpa_subspace_eig(ApB, AmB, nroots, zero_pad, e_val_n, done):
 
     r_eval = torch.sqrt(r_eval)
 
-    nmol, subspacesize = ApB.shape[0], ApB.shape[1]
-    e_vec_n = torch.zeros(H.shape[0], subspacesize, nroots, device=H.device, dtype=H.dtype)
+    # the requested roots of each molecule are the nroots eigenvalues after its zero_pad padded ones
+    roots = pad.unsqueeze(1) + torch.arange(nroots, device=H.device)
+    eval_current = r_eval.gather(1, roots)
+    small_eval = eval_current < 0.1
+    if small_eval.any():
+        row = int(torch.nonzero(small_eval.any(dim=1))[0])
+        raise ValueError(
+            f"For molecule {active[row] + 1} we have very small eigenvalues w = {eval_current[row, small_eval[row]].tolist()}. "
+            "Consider increasing SCF convergence tolerance; "
+            "The SCF solution might not be a minimum."
+        )
+    e_val_n[active] = eval_current
+    e_vec_n = r_evec.gather(2, roots.unsqueeze(1).expand(-1, H.shape[1], -1))
 
-    # Update eigenvalues and eigenvectors for each active molecule.
-    for j, mol_idx in enumerate(active_indices):
-        start_idx = int(zero_pad[mol_idx].item())
-        end_idx = start_idx + nroots
-        eval_current = r_eval[j, start_idx:end_idx]
+    # r_evec is F^(-1)|X+Y>, with A-B = F F^T
+    XpY = AmB_factor @ e_vec_n
 
-        small_eval = eval_current < 0.1
-        if torch.any(small_eval):
-            ev_bad = eval_current[small_eval]
-            error_msg = (
-                f"For molecule {mol_idx + 1} we have very small eigenvalues w = {ev_bad.tolist()}. "
-                "Consider increasing SCF convergence tolerance; "
-                "The SCF solution might not be a minimum."
-            )
-            raise ValueError(error_msg)
-
-        e_val_n[mol_idx] = eval_current
-        e_vec_n[j] = r_evec[j, :, start_idx:end_idx]
-
-    # r_evec is (A-B)^(-1/2)|X+Y>
-    # |X+Y>  = (A-B)^(1/2) r_evec
-    XpY = AmB_sqrt @ e_vec_n
-
-    # # |X-Y> = w*(A-B)^(-1)|X+Y>
-    # AmB_inverse = AmB_evec @ torch.diag_embed(1.0/AmB_eval) @ AmB_evec.transpose(1,2)
-    # XmY = (AmB_inverse @ XpY)*e_val_n[~done].unsqueeze(1)
-
-    # Alternately, |X-Y> = (A+B)|X+Y>/w. This might be easier than calculating (A-B)^(-1)
-    XmY = (ApB[~done] @ XpY) / e_val_n[~done].unsqueeze(1)
+    # |X-Y> = (A+B)|X+Y>/w
+    XmY = (ApB_act @ XpY) / eval_current.unsqueeze(1)
 
     X = XpY + XmY
     Y = XpY - XmY
@@ -293,10 +274,10 @@ def rpa_subspace_eig(ApB, AmB, nroots, zero_pad, e_val_n, done):
     X /= XYnorm.unsqueeze(1)
     Y /= XYnorm.unsqueeze(1)
 
-    X_vec = torch.zeros(nmol, subspacesize, nroots, device=H.device, dtype=H.dtype)
+    X_vec = torch.zeros(ApB.shape[0], ApB.shape[1], nroots, device=H.device, dtype=H.dtype)
     Y_vec = torch.zeros_like(X_vec)
-    X_vec[~done] = X
-    Y_vec[~done] = Y
+    X_vec[active] = X
+    Y_vec[active] = Y
     return X_vec, Y_vec
 
 

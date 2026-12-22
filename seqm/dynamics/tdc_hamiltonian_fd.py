@@ -94,31 +94,23 @@ def _directional_overlap_derivative(mol, xij_plus, rij_plus, xij_minus, rij_minu
     beta = mol.parameters["beta"]
     overlap_fn, overlap_args, *_ = overlap_kernel_data(mol)
 
-    di_plus = torch.zeros((npairs, 4, 4), dtype=dtype, device=device)
-    di_minus = torch.zeros_like(di_plus)
+    def overlap_within_cutoff(xij, rij):
+        di = torch.zeros((npairs, 4, 4), dtype=dtype, device=device)
+        pairs = (rij <= overlap_cutoff).nonzero().squeeze(1)
+        if pairs.numel() > 0:
+            di[pairs] = overlap_fn(
+                mol.ni[pairs],
+                mol.nj[pairs],
+                xij[pairs],
+                rij[pairs],
+                zeta[mol.idxi[pairs]],
+                zeta[mol.idxj[pairs]],
+                *overlap_args,
+            )
+        return di
 
-    mask_plus = rij_plus <= overlap_cutoff
-    mask_minus = rij_minus <= overlap_cutoff
-    if mask_plus.any():
-        di_plus[mask_plus] = overlap_fn(
-            mol.ni[mask_plus],
-            mol.nj[mask_plus],
-            xij_plus[mask_plus],
-            rij_plus[mask_plus],
-            zeta[mol.idxi][mask_plus],
-            zeta[mol.idxj][mask_plus],
-            *overlap_args,
-        )
-    if mask_minus.any():
-        di_minus[mask_minus] = overlap_fn(
-            mol.ni[mask_minus],
-            mol.nj[mask_minus],
-            xij_minus[mask_minus],
-            rij_minus[mask_minus],
-            zeta[mol.idxi][mask_minus],
-            zeta[mol.idxj][mask_minus],
-            *overlap_args,
-        )
+    di_plus = overlap_within_cutoff(xij_plus, rij_plus)
+    di_minus = overlap_within_cutoff(xij_minus, rij_minus)
 
     overlap_t = (di_plus - di_minus) / (2.0 * dtnact)
     overlap_t[..., 0, 0] *= beta[mol.idxi, 0] + beta[mol.idxj, 0]

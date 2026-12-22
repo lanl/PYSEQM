@@ -173,9 +173,10 @@ def _run_uniform_davidson(
         scatter_new_subspace(space.HV, HV_batch, batch_idx, abs_idx, mask)
 
         vend_max = max(vend_h)
-        active_mask = ~done
+        active = torch.nonzero(~done).squeeze(1)
+        active_h = active.tolist()
         # Only the rows added this iteration are new, so update just those rows and columns of the cached H
-        for i in torch.nonzero(active_mask).squeeze(1).tolist():
+        for i in active_h:
             # vstart is advanced past a collapse, so a collapsed molecule needs the explicit rebuild flag
             start, stop = (0 if rebuild_H[i] else vstart_h[i]), vend_h[i]
             # H is symmetric, so the new rows are the transpose of the new columns
@@ -186,10 +187,10 @@ def _run_uniform_davidson(
         H = space.H[:, :vend_max, :vend_max]
 
         davidson_iter = davidson_iter + 1
-        n_iters[~done] = davidson_iter
+        n_iters[active] = davidson_iter
 
         # Diagonalize the subspace hamiltonian
-        e_vec_n = get_subspace_eig_batched(H, nroots, vend, e_val_n, done, nonorthogonal)
+        e_vec_n = get_subspace_eig_batched(H, nroots, vend_h, e_val_n, active_h, nonorthogonal)
 
         # Compute CIS amplitudes and the residual
         amplitudes = torch.einsum("bvr,bvo->bro", e_vec_n, space.V[:, :vend_max, :])
@@ -199,25 +200,27 @@ def _run_uniform_davidson(
         resid_norm = torch.linalg.vector_norm(residual, dim=2, ord=torch.inf)
         roots_not_converged = resid_norm > root_tol
 
-        n_new = roots_not_converged.sum(1).tolist()
-        space.reserve(max((v + n for v, n, d in zip(vend_h, n_new, done.tolist()) if not d), default=0))
-        mol_converged, done_this_loop, collapse_mask = update_subspace_status(
+        not_converged_h = roots_not_converged.tolist()
+        space.reserve(max((vend_h[i] + sum(not_converged_h[i]) for i in active_h), default=0))
+        _, _, collapse_mask = update_subspace_status(
             done, roots_not_converged, vend, space.max_rows, nov, davidson_iter, n_iters
         )
-        amplitude_store[done_this_loop] = amplitudes[done_this_loop]
+        finished = [i for i in active_h if not any(not_converged_h[i])]
+        amplitude_store[finished] = amplitudes[finished]
 
         # Collapse the subspace for those molecules whose subspace will exceed maxSubspacesize
-        if collapse_mask.sum() > 0:
+        collapse_h = torch.nonzero(collapse_mask).squeeze(1).tolist()
+        if collapse_h:
             if davidson_iter == 1:
                 raise Exception(
                     "Insufficient memory to perform even a single iteration of subspace expansion"
                 )
 
             # Thick restart: keep the Ritz vectors and the previous Ritz vectors of the unconverged roots
-            n_collapses[collapse_mask] += 1
-            for i in torch.nonzero(collapse_mask).squeeze(1).tolist():
+            n_collapses[collapse_h] += 1
+            for i in collapse_h:
                 n = vend_h[i]
-                previous = e_vec_prev[i, :n, roots_not_converged[i]].T
+                previous = e_vec_prev[i, :n, not_converged_h[i]].T
                 previous = torch.nn.functional.pad(previous, (0, n - previous.shape[1]))
                 K = e_vec_n.new_zeros(nroots + previous.shape[0], n)
                 K[:nroots] = e_vec_n[i, :n].T
@@ -232,15 +235,11 @@ def _run_uniform_davidson(
                 vstart[i], vend[i] = 0, nkeep
         e_vec_prev = e_vec_n
 
-        # Orthogonalize the residual vectors for molecules
-        orthogonalize_mask = (~done) & (~mol_converged)  # & (~collapse_condition)
-        mols_to_ortho = torch.nonzero(orthogonalize_mask).squeeze(1)
-
-        # Molecules converge at different rates so we have to loop through molecules one by one
-        for i in mols_to_ortho.tolist():
+        # Molecules converge at different rates so we have to loop through the unconverged ones one by one
+        for i in (i for i in active_h if any(not_converged_h[i])):
             newsubspace = davidson_precondition(
-                residual[i, roots_not_converged[i], :],
-                e_val_n[i, roots_not_converged[i]].unsqueeze(1) - approxH[i].unsqueeze(0),
+                residual[i, not_converged_h[i], :],
+                e_val_n[i, not_converged_h[i]].unsqueeze(1) - approxH[i].unsqueeze(0),
             )
 
             vstart_h[i] = vend_h[i]
@@ -259,8 +258,6 @@ def _run_uniform_davidson(
             # if davidson_iter % 5 == 0:
             # print(f"davidson_iteration {davidson_iter:2}: Found {nroots-roots_left}/{nroots} states, Total Error: {torch.sum(resid_norm[i]):.4e}")
 
-        if torch.all(done):
-            break
         if davidson_iter > max_iter:
             break
 
@@ -553,7 +550,7 @@ def _contract_exchange_4x4(P, w, ind, out, w16=None):
     return out
 
 
-def get_subspace_eig_batched(H, nroots, vend, e_val_n, done, nonorthogonal):
+def get_subspace_eig_batched(H, nroots, vend_h, e_val_n, active_h, nonorthogonal):
     if nonorthogonal:
         raise NotImplementedError("Non-orthogonal davidson not yet implemented")
         # # Need to solve the generalized eigenvalue problem
@@ -592,11 +589,10 @@ def get_subspace_eig_batched(H, nroots, vend, e_val_n, done, nonorthogonal):
             e_vec_n[0] = r_evec[0, :, :nroots]
             return e_vec_n
 
-        active_indices = torch.nonzero(~done, as_tuple=False).squeeze(1)
-
-        for v in torch.unique(vend[active_indices]):
-            v_int = int(v.item())
-            group = active_indices[vend[active_indices] == v]
+        by_size = {}
+        for i in active_h:
+            by_size.setdefault(vend_h[i], []).append(i)
+        for v_int, group in by_size.items():
             r_eval, r_evec = torch.linalg.eigh(H[group, :v_int, :v_int])
             e_val_n[group] = r_eval[:, :nroots]
             e_vec_n[group, :v_int] = r_evec[:, :, :nroots]

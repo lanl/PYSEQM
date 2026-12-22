@@ -105,6 +105,7 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
     root_idx = torch.arange(nroots_max, device=device).unsqueeze(0)  # (1, k_max)
     active_root_mask = root_idx < nroots_target.unsqueeze(1)  # (nmol, k_max)
     roots_not_converged = torch.zeros(nmol, nroots_max, dtype=torch.bool, device=device)
+    nroots_h = nroots_target.tolist()
 
     while davidson_iter <= max_iter:  # Davidson loop
         V_batched, batch_idx, abs_idx, mask = gather_new_subspace(space.V, vstart, vend, done)
@@ -117,15 +118,16 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
         )
         scatter_new_subspace(space.HV, HV_batch, batch_idx, abs_idx, mask)
 
-        vend_max = int(torch.max(vend).item())
+        vend_h = vend.tolist()
+        vend_max = max(vend_h)
+        active_h = torch.nonzero(~done).squeeze(1).tolist()
         H = torch.einsum("bno,bro->bnr", space.V[:, :vend_max], space.HV[:, :vend_max])
 
         davidson_iter = davidson_iter + 1
 
         # Diagonalize the subspace hamiltonian
-        zero_pad = vend_max - vend  # Zero-padding for molecules with smaller subspaces
         e_vec_n = get_subspace_eig_any_batched(
-            H, nroots_target, nroots_max, zero_pad, e_val_n, done, nonorthogonal
+            H, nroots_h, nroots_max, vend_h, e_val_n, active_h, nonorthogonal
         )
 
         # Compute CIS amplitudes and the residual
@@ -138,42 +140,42 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
         resid_norm = torch.linalg.vector_norm(residual, dim=2, ord=torch.inf)
         roots_not_converged = (resid_norm > root_tol) & active_root_mask
 
-        space.reserve(int(torch.where(done, 0, vend + roots_not_converged.sum(1)).max().item()))
-        mol_converged, done_this_loop, collapse_mask = update_subspace_status(
+        not_converged_h = roots_not_converged.tolist()
+        space.reserve(max((vend_h[i] + sum(not_converged_h[i]) for i in active_h), default=0))
+        _, _, collapse_mask = update_subspace_status(
             done, roots_not_converged, vend, space.max_rows, nov, davidson_iter, n_iters
         )
-        amplitude_store[done_this_loop] = amplitudes[done_this_loop]
+        finished = [i for i in active_h if not any(not_converged_h[i])]
+        amplitude_store[finished] = amplitudes[finished]
 
         # Collapse the subspace for those molecules whose subspace will exceed maxSubspacesize
-        if collapse_mask.sum() > 0:
+        collapse_h = torch.nonzero(collapse_mask).squeeze(1).tolist()
+        if collapse_h:
             if davidson_iter == 1:
                 raise Exception(
                     "Insufficient memory to perform even a single iteration of subspace expansion"
                 )
 
-            space.V[collapse_mask] = 0
-
-            idxs = torch.nonzero(collapse_mask, as_tuple=False).squeeze(1)
-            for i in idxs:
-                ki = int(nroots_target[i].item())
+            space.V[collapse_h] = 0
+            for i in collapse_h:
+                ki = nroots_h[i]
                 space.V[i, :ki, :] = amplitudes[i, :ki, :]
                 space.HV[i, :ki, :] = torch.einsum("vr,vo->ro", e_vec_n[i, :, :ki], space.HV[i, :vend_max, :])
                 space.HV[i, ki:, :].zero_()
-                vend[i] = ki
-            vstart[collapse_mask] = 0
-            n_collapses[collapse_mask] += 1
+                vend[i] = vend_h[i] = ki
+            vstart[collapse_h] = 0
+            n_collapses[collapse_h] += 1
 
-        # Orthogonalize the residual vectors for molecules
-        orthogonalize_mask = (~done) & (~mol_converged)  # & (~collapse_condition)
-        mols_to_ortho = torch.nonzero(orthogonalize_mask).squeeze(1)
-        for i in mols_to_ortho:
-            newsubspace = residual[i, roots_not_converged[i], :] / (
-                e_val_n[i, roots_not_converged[i]].unsqueeze(1) - approxH[i].unsqueeze(0)
+        # Orthogonalize the residual vectors of the molecules that are not converged
+        for i in (i for i in active_h if any(not_converged_h[i])):
+            newsubspace = residual[i, not_converged_h[i], :] / (
+                e_val_n[i, not_converged_h[i]].unsqueeze(1) - approxH[i].unsqueeze(0)
             )
 
-            vstart[i] = vend[i]
-            vend[i] = orthogonalize_to_current_subspace(space.V[i], newsubspace, vend[i], vector_tol)
-            if vend[i] - vstart[i] == 0:
+            start = vend_h[i]
+            vend_h[i] = orthogonalize_to_current_subspace(space.V[i], newsubspace, start, vector_tol)
+            vstart[i], vend[i] = start, vend_h[i]
+            if vend_h[i] - start == 0:
                 done[i] = True
                 amplitude_store[i] = amplitudes[i]
                 n_iters[i] = davidson_iter
@@ -183,8 +185,6 @@ def _run_mixed_davidson(mol, w, e_mo, nroots, root_tol, init_amplitude_guess=Non
             # states_found = f'{nroots-roots_left:3d}/{nroots:3d}'
             # print(f"{davidson_iter:10d} | {states_found:^15} | {total_error[i]:15.4e}")
 
-        if torch.all(done):
-            break
         if davidson_iter > max_iter:
             break
 
@@ -533,25 +533,22 @@ def makeA_pi_symm_any_batch(mol, P0, w, parameters=None):
     return F
 
 
-def get_subspace_eig_any_batched(H, nroots, max_nroots, zero_pad, e_val_n, done, nonorthogonal):
+def get_subspace_eig_any_batched(H, nroots_h, max_nroots, vend_h, e_val_n, active_h, nonorthogonal):
     if nonorthogonal:
         raise NotImplementedError("Non-orthogonal davidson not yet implemented")
 
-    else:
-        r_eval, r_evec = torch.linalg.eigh(H[~done])  # find the eigenvalues and the eigenvectors
+    r_eval, r_evec = torch.linalg.eigh(H[active_h])  # find the eigenvalues and the eigenvectors
 
-        nmol, subspacesize = H.shape[0], H.shape[1]
-        e_vec_n = torch.zeros(nmol, subspacesize, max_nroots, device=H.device, dtype=H.dtype)
+    nmol, subspacesize = H.shape[0], H.shape[1]
+    e_vec_n = torch.zeros(nmol, subspacesize, max_nroots, device=H.device, dtype=H.dtype)
 
-        active_indices = torch.nonzero(~done, as_tuple=False).squeeze(1)
-
-        # Update eigenvalues and eigenvectors for each active molecule.
-        for j, mol_idx in enumerate(active_indices):
-            k = int(nroots[mol_idx].item())
-            s = int(zero_pad[mol_idx].item())
-            e_val_n[mol_idx, :k] = r_eval[j, s : s + k]
-            e_vec_n[mol_idx, :, :k] = r_evec[j, :, s : s + k]
-        return e_vec_n
+    # Update eigenvalues and eigenvectors for each active molecule; the first subspacesize - vend eigenvalues are padding.
+    for j, mol_idx in enumerate(active_h):
+        k = nroots_h[mol_idx]
+        s = subspacesize - vend_h[mol_idx]
+        e_val_n[mol_idx, :k] = r_eval[j, s : s + k]
+        e_vec_n[mol_idx, :, :k] = r_evec[j, :, s : s + k]
+    return e_vec_n
 
 
 def calc_transition_dipoles_any_batch(
