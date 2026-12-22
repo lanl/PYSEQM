@@ -281,6 +281,7 @@ def measure_convergence(
     Pold,
     P,
     notconverged,
+    active,
     matrix_size_sqrt,
     dm_err,
     dm_element_err,
@@ -291,10 +292,10 @@ def measure_convergence(
     diis_error=None,
     unrestricted=False,
 ):
-    """Update per-molecule convergence state and return its diagnostic maxima."""
-    active = notconverged
+    """Update per-molecule convergence state; ``active`` are the indices of the molecules not converged so far.
 
-    # Energy error
+    Returns the new ``notconverged`` mask and its indices, plus the diagnostic maxima.
+    """
     err[active] = Eelec_new[active] - Eelec[active]
     bad = err.abs() > eps
 
@@ -304,19 +305,19 @@ def measure_convergence(
         bad = bad | diis_bad
 
     # Only compute DM error where energy & DIIS don't already fail
-    dm_mask = active & ~bad
-    if dm_mask.any():
-        dP = P[dm_mask] - Pold[dm_mask]
+    dm_idx = (notconverged & ~bad).nonzero().squeeze(1)
+    if dm_idx.numel() > 0:
+        dP = P[dm_idx] - Pold[dm_idx]
         if unrestricted:
             dP = dP.sum(dim=1)  # shape: (B, n, n)
-        dm_err[dm_mask] = torch.norm(dP, dim=(1, 2)) / matrix_size_sqrt[dm_mask]
-        dm_element_err[dm_mask] = torch.amax(dP.abs(), dim=(1, 2))
+        dm_err[dm_idx] = torch.norm(dP, dim=(1, 2)) / matrix_size_sqrt[dm_idx]
+        dm_element_err[dm_idx] = torch.amax(dP.abs(), dim=(1, 2))
 
     dm_bad = dm_err > eps * CONVERGENCE_DM_ERROR_FACTOR
     dm_elem_bad = dm_element_err > eps * CONVERGENCE_DM_ELEMENT_FACTOR
 
     notconverged = bad | dm_bad | dm_elem_bad
-    return notconverged, dm_err.max(), dm_element_err.max()
+    return notconverged, notconverged.nonzero().squeeze(1), dm_err.max(), dm_element_err.max()
 
 
 def reshape_Hcore(M, nmol, molsize, has_d):
@@ -368,32 +369,30 @@ def scf_forward0(problem, P, configuration, backward=False, verbose=True):
         has_d, configuration.sp2, molsize, backward, configuration.converger, unrestricted
     )
 
+    active = torch.arange(nmol, device=M.device)
     for k in range(MAX_ITER + 1):
-        Pnew[notconverged] = make_Pnew(
-            F[notconverged],
-            nSuperHeavy[notconverged],
-            nHeavy[notconverged],
-            nHydro[notconverged],
-            nOccMO[notconverged],
+        Pnew[active] = make_Pnew(
+            F[active], nSuperHeavy[active], nHeavy[active], nHydro[active], nOccMO[active]
         )
 
         if unrestricted:
-            Pnew[notconverged] = Pnew[notconverged] / 2
+            Pnew[active] = Pnew[active] / 2
 
         if backward:
             Pold = P.detach()
             P = torch.where(notconverged.view(-1, *[1] * (P.dim() - 1)), torch.lerp(Pnew, P, alpha), P)
         else:
-            Pold[notconverged] = P[notconverged]
-            P[notconverged] = alpha * P[notconverged] + one_minus_alpha * Pnew[notconverged]
+            Pold[active] = P[active]
+            P[active] = alpha * P[active] + one_minus_alpha * Pnew[active]
 
         F = build_fock(problem, configuration, P)
-        Eelec_new[notconverged] = elec_energy(P[notconverged], F[notconverged], Hcore[notconverged])
+        Eelec_new[active] = elec_energy(P[active], F[active], Hcore[active])
 
-        notconverged, max_dm_err, max_dm_element_err = measure_convergence(
+        notconverged, active, max_dm_err, max_dm_element_err = measure_convergence(
             Pold,
             P,
             notconverged,
+            active,
             matrix_size_sqrt,
             dm_err,
             dm_element_err,
@@ -404,9 +403,9 @@ def scf_forward0(problem, P, configuration, backward=False, verbose=True):
             unrestricted=unrestricted,
         )
 
-        Eelec[notconverged] = Eelec_new[notconverged]
+        Eelec[active] = Eelec_new[active]
 
-        Nnot = int(notconverged.sum())
+        Nnot = active.numel()
         if debug:
             print(
                 "scf direct step  : {:>3d} | E[{:>4d}]: {:>12.8f} | MAX \u0394E[{:>4d}]: {:>12.8f} | MAX \u0394DM[{:>4d}]: {:>12.7f} | MAX \u0394DM_ij[{:>4d}]: {:>10.7f}".format(
@@ -542,24 +541,20 @@ def scf_forward1(problem, P, configuration, backward=False, verbose=True):
         has_d, configuration.sp2, molsize, backward, configuration.converger, unrestricted
     )
 
+    active = torch.arange(nmol, device=M.device)
     for k in range(1, MAX_ITER + 1):
         # Build current density from current Fock
-        Pnew[notconverged] = make_Pnew(
-            F[notconverged],
-            nSuperHeavy[notconverged],
-            nHeavy[notconverged],
-            nHydro[notconverged],
-            nOccMO[notconverged],
+        Pnew[active] = make_Pnew(
+            F[active], nSuperHeavy[active], nHeavy[active], nHydro[active], nOccMO[active]
         )
 
         if unrestricted:
-            Pnew[notconverged] = Pnew[notconverged] / 2.0
+            Pnew[active] = Pnew[active] / 2.0
 
-        nz = notconverged.nonzero(as_tuple=False).squeeze(-1)
-        P_prev = P[nz]  # [B, nbas, nbas]
-        P_cur = Pnew[nz]  # [B, nbas, nbas]
+        P_prev = P[active]  # [B, nbas, nbas]
+        P_cur = Pnew[active]  # [B, nbas, nbas]
         # the extrapolation factor is only evaluated every third iteration
-        Dprev_nz = Dprev[nz] if k % 3 == 0 else None
+        Dprev_nz = Dprev[active] if k % 3 == 0 else None
         if unrestricted:
             Pmix_0 = adaptive_mix(
                 k, P_prev[:, 0], P_cur[:, 0], unrestricted, Dprev_nz[:, 0] if Dprev_nz is not None else None
@@ -571,43 +566,44 @@ def scf_forward1(problem, P, configuration, backward=False, verbose=True):
                 # Build full-batch P via masked where (keeps autograd graph intact)
                 Pold = P.detach()
                 P = P.clone()
-                P[notconverged, 0] = Pmix_0
-                P[notconverged, 1] = Pmix_1
+                P[active, 0] = Pmix_0
+                P[active, 1] = Pmix_1
             else:
                 # Only touch notconverged rows (leanest path)
-                Pold[notconverged] = P[notconverged]
-                P[notconverged, 0] = Pmix_0
-                P[notconverged, 1] = Pmix_1
+                Pold[active] = P[active]
+                P[active, 0] = Pmix_0
+                P[active, 1] = Pmix_1
             del Pmix_0, Pmix_1
             # store P_k - P_{k-1} per spin channel for the next step's factor
             with torch.no_grad():
-                Dprev[notconverged, 0] = (P_cur[:, 0] - P_prev[:, 0]).detach()
-                Dprev[notconverged, 1] = (P_cur[:, 1] - P_prev[:, 1]).detach()
+                Dprev[active, 0] = (P_cur[:, 0] - P_prev[:, 0]).detach()
+                Dprev[active, 1] = (P_cur[:, 1] - P_prev[:, 1]).detach()
         else:
             Pmix = adaptive_mix(k, P_prev, P_cur, unrestricted, Dprev_nz)
             if backward:
                 # Build full-batch P via masked where (keeps autograd graph intact)
                 Pold = P.detach()
                 P = P.clone()
-                P[notconverged] = Pmix
+                P[active] = Pmix
             else:
                 # Only touch notconverged rows (leanest path)
-                Pold[notconverged] = P[notconverged]
-                P[notconverged] = Pmix
+                Pold[active] = P[active]
+                P[active] = Pmix
             del Pmix
 
             # store P_k - P_{k-1} for the next step's factor (after the call above used the old value)
             with torch.no_grad():
-                Dprev[notconverged] = (P_cur - P_prev).detach()
+                Dprev[active] = (P_cur - P_prev).detach()
 
         # Rebuild Fock with mixed density
         F = build_fock(problem, configuration, P)
-        Eelec_new[notconverged] = elec_energy(P[notconverged], F[notconverged], Hcore[notconverged])
+        Eelec_new[active] = elec_energy(P[active], F[active], Hcore[active])
 
-        notconverged, max_dm_err, max_dm_element_err = measure_convergence(
+        notconverged, active, max_dm_err, max_dm_element_err = measure_convergence(
             Pold,
             P,
             notconverged,
+            active,
             matrix_size_sqrt,
             dm_err,
             dm_element_err,
@@ -618,9 +614,9 @@ def scf_forward1(problem, P, configuration, backward=False, verbose=True):
             unrestricted=unrestricted,
         )
 
-        Eelec[notconverged] = Eelec_new[notconverged]
+        Eelec[active] = Eelec_new[active]
 
-        Nnot = int(notconverged.sum())
+        Nnot = active.numel()
         if debug:
             print(
                 "scf adaptive step    : {:>3d} | E[{:>4d}]: {:>12.8f} | MAX ΔE[{:>4d}]: {:>12.8f} | MAX ΔDM[{:>4d}]: {:>12.7f} | MAX ΔDM_ij[{:>4d}]: {:>10.7f}".format(
@@ -760,6 +756,7 @@ def scf_forward2(problem, P, configuration, backward=False, verbose=True):
     else:
         raise RuntimeError
 
+    active = torch.arange(nmol, device=device)
     for k in range(k, MAX_ITER + 1):
         if Nnot == 0:
             if verbose:
@@ -785,30 +782,28 @@ def scf_forward2(problem, P, configuration, backward=False, verbose=True):
         nvalid.add_(1).clamp_(max=nFock)
         mix = alpha_direct * (nvalid < 2).to(dtype)  # direct mixing until two residuals are stored
         # store fock matrix
-        FOCK[notconverged, counter, :, :] = restrict(F[notconverged])
+        FOCK[active, counter, :, :] = restrict(F[active])
         with torch.no_grad():
-            F_nc = restrict(F[notconverged])  # (N_act, nk, nk)
-            P_nc = restrict(P[notconverged])
+            F_nc = restrict(F[active])  # (N_act, nk, nk)
+            P_nc = restrict(P[active])
 
-            C = F_nc.matmul(P_nc) - P_nc.matmul(F_nc)  # (N_act, nk, nk)
-
-            # pack upper triangle into vector
-            C_packed = C[:, tri_i, tri_j]  # (N_act, ntri)
-            FPPF_packed[notconverged, counter, :] = C_packed
-            diis_error[notconverged] = torch.amax(C_packed.abs(), dim=(1))
+            # F and P are symmetric, so P F = (F P)^T
+            FP = F_nc.matmul(P_nc)
+            C_packed = FP[:, tri_i, tri_j] - FP[:, tri_j, tri_i]  # (N_act, ntri)
+            FPPF_packed[active, counter, :] = C_packed
+            diis_error[active] = torch.amax(C_packed.abs(), dim=(1))
             # dot products <E(counter), E(j)> over packed indices
             prod = torch.bmm(
-                FPPF_packed[notconverged, counter : counter + 1, :],
-                FPPF_packed[notconverged, :cFock, :].transpose(1, 2),
+                FPPF_packed[active, counter : counter + 1, :], FPPF_packed[active, :cFock, :].transpose(1, 2)
             )  #  result: (N_act, 1, cFock)
-            EMAT[notconverged, counter, :cFock] = prod[:, 0, :]
-            EMAT[notconverged, :cFock, counter] = prod[:, 0, :]
+            EMAT[active, counter, :cFock] = prod[:, 0, :]
+            EMAT[active, :cFock, counter] = prod[:, 0, :]
 
         if cFock >= 2:
             with torch.no_grad():
-                valid = (counter - slots) % nFock < nvalid[notconverged, None]  # (N_act, nFock)
+                valid = (counter - slots) % nFock < nvalid[active, None]  # (N_act, nFock)
                 valid = torch.cat((valid, valid.new_ones(valid.shape[0], 1)), dim=1)  # border is always valid
-                EVEC = EMAT[notconverged]
+                EVEC = EMAT[active]
                 # EVEC += EVEC.tril(-1).transpose(1,2) # no need to symmetrize because torch.linalg.eigh uses only the lower triangle
                 denom = EVEC[:, counter, counter].clamp(clamp_eps)
                 EVEC[:, :nFock, :nFock] /= denom.view(-1, 1, 1)
@@ -819,31 +814,25 @@ def scf_forward2(problem, P, configuration, backward=False, verbose=True):
                 absvals = L.abs()
                 # reset the history only of molecules whose EVEC is ill-conditioned
                 cond = torch.amax(absvals, dim=-1) / torch.amin(absvals, dim=-1)  # .clamp(min=1e-15)
-                nvalid[notconverged] *= cond <= DIIS_RESET_COND
+                nvalid[active] *= cond <= DIIS_RESET_COND
                 valid_eigs = absvals > eval_eps
                 inv_eig = torch.zeros_like(L)
                 inv_eig[valid_eigs] = L[valid_eigs].reciprocal()
                 coeff = -torch.einsum("bki,bi,bi->bk", Q[:, :cFock, :], inv_eig, Q[:, -1, :])  # (b', cFock)
                 # one stored Fock matrix: keep it unchanged
                 coeff = torch.where(
-                    (mix[notconverged] > 0)[:, None],
-                    (slots[:cFock] == counter).to(dtype),
-                    coeff * valid[:, :cFock],
+                    (mix[active] > 0)[:, None], (slots[:cFock] == counter).to(dtype), coeff * valid[:, :cFock]
                 )
 
-            F_new = torch.sum(FOCK[notconverged, :cFock] * coeff[:, :, None, None], dim=1)
+            F_new = torch.sum(FOCK[active, :cFock] * coeff[:, :, None, None], dim=1)
             if keep is not None:
                 F_full = torch.zeros(F_new.shape[0], nbas, nbas, dtype=dtype, device=device)
                 F_full[:, keep[:, None], keep[None, :]] = F_new
                 F_new = F_full
-            F[notconverged] = F_new
+            F[active] = F_new
 
-        Pnew[notconverged] = make_Pnew(
-            F[notconverged],
-            nSuperHeavy[notconverged],
-            nHeavy[notconverged],
-            nHydro[notconverged],
-            nOccMO[notconverged],
+        Pnew[active] = make_Pnew(
+            F[active], nSuperHeavy[active], nHeavy[active], nHydro[active], nOccMO[active]
         )
 
         if backward:
@@ -851,18 +840,19 @@ def scf_forward2(problem, P, configuration, backward=False, verbose=True):
             a = mix.view(-1, 1, 1)
             P = torch.where(notconverged.view(-1, 1, 1), a * P + (1.0 - a) * Pnew, P)
         else:
-            Pold[notconverged] = P[notconverged]
-            a = mix[notconverged].view(-1, 1, 1)
-            P[notconverged] = a * P[notconverged] + (1.0 - a) * Pnew[notconverged]
+            Pold[active] = P[active]
+            a = mix[active].view(-1, 1, 1)
+            P[active] = a * P[active] + (1.0 - a) * Pnew[active]
 
         F = build_fock(problem, configuration, P)
 
-        Eelec_new[notconverged] = elec_energy(P[notconverged], F[notconverged], Hcore[notconverged])
+        Eelec_new[active] = elec_energy(P[active], F[active], Hcore[active])
 
-        notconverged, max_dm_err, max_dm_element_err = measure_convergence(
+        notconverged, active, max_dm_err, max_dm_element_err = measure_convergence(
             Pold,
             P,
             notconverged,
+            active,
             matrix_size_sqrt,
             dm_err,
             dm_element_err,
@@ -873,9 +863,9 @@ def scf_forward2(problem, P, configuration, backward=False, verbose=True):
             diis_error=diis_error,
         )
 
-        Eelec[notconverged] = Eelec_new[notconverged]
+        Eelec[active] = Eelec_new[active]
 
-        Nnot = int(notconverged.sum())
+        Nnot = active.numel()
         if debug:
             print(
                 "scf pulay seeding step   : {:>3d} | MAX \u0394E[{:>4d}]: {:>12.7f} | MAX \u0394DM[{:>4d}]: {:>12.7f} | MAX \u0394DM_ij[{:>4d}]: {:>10.7f}".format(
@@ -939,20 +929,19 @@ def scf_forward3(problem, P, configuration, backward=False, verbose=False):
     Eelec = torch.zeros((nmol), dtype=P.dtype, device=P.device)
     Eelec_new = torch.zeros_like(Eelec)
 
+    active = torch.arange(nmol, device=M.device)
     while 1:
-        if notconverged.any():
+        if active.numel() > 0:
             COUNTER = COUNTER + 1
             (
-                D[notconverged],
-                S_Ent[notconverged],
-                QQ[notconverged],
-                e[notconverged],
-                Fe_occ[notconverged],
-                mu0[notconverged],
-                Occ_mask[notconverged],
-            ) = Fermi_Q(
-                F[notconverged], Temp, nOccMO[notconverged], nHeavy[notconverged], nHydro[notconverged], kB
-            )
+                D[active],
+                S_Ent[active],
+                QQ[active],
+                e[active],
+                Fe_occ[active],
+                mu0[active],
+                Occ_mask[active],
+            ) = Fermi_Q(F[active], Temp, nOccMO[active], nHeavy[active], nHydro[active], kB)
 
             dDS = K0 * (D - P)
             dW = dDS
@@ -1012,12 +1001,11 @@ def scf_forward3(problem, P, configuration, backward=False, verbose=False):
                 #         O[:,I,J] = torch.sum(W[:,:,:,I].transpose(1,2) * W[:,:,:,J], dim=(1,2))
                 #         O[:,J,I] = O[:,I,J]
 
-                MM = torch.inverse(O)
                 Wm = W[:, :, :, :Rank_m]
                 Wm_t = Wm.permute(0, 3, 1, 2)  # B, Rank_m, nbas, nbas
                 b = (Wm_t * dDS[:, None, :, :]).sum(dim=(2, 3))
-                # coeff_I = Σ_J MM_{IJ} * b_J, shape (B, Rank_m)
-                coeff = torch.bmm(MM, b.unsqueeze(-1)).squeeze(-1)
+                # coeff = O^-1 b, shape (B, Rank_m)
+                coeff = torch.linalg.solve(O, b.unsqueeze(-1)).squeeze(-1)
                 # IdentRes = Σ_I coeff_I * W_I
                 # coeff_expanded: (B, Rank_m, 1, 1)
                 coeff_expanded = coeff.unsqueeze(-1).unsqueeze(-1)
@@ -1032,25 +1020,26 @@ def scf_forward3(problem, P, configuration, backward=False, verbose=False):
                     dDS, ord="fro", dim=(1, 2)
                 )
 
-            V_m = V[notconverged, :, :, :Rank_m]
+            V_m = V[active, :, :, :Rank_m]
             V_t = V_m.permute(0, 3, 1, 2)  # (B, Rank_m, nbas, nbas)
             # reuse 'coeff' from above: (B, Rank_m)
-            deltaP = (coeff_expanded[notconverged] * V_t).sum(dim=1)  # (B, nbas, nbas)
-            P[notconverged] = P[notconverged] - deltaP
+            deltaP = (coeff_expanded[active] * V_t).sum(dim=1)  # (B, nbas, nbas)
+            P[active] = P[active] - deltaP
             # for I in range(0, Rank_m):
             #     for J in range(0, Rank_m):
             #         P[notconverged] = P[notconverged] - \
             #                 MM[notconverged,I,J].view(-1, 1, 1) *torch.sum(W[notconverged,:,:,J].transpose(1,2)*dDS[notconverged], dim=(1,2)).view(-1, 1, 1) * V[notconverged,:,:,I]
 
             F = build_fock(problem, configuration, P)
-            Eelec_new[notconverged] = elec_energy(P[notconverged], F[notconverged], Hcore[notconverged])
-            err[notconverged] = torch.abs(Eelec_new[notconverged] - Eelec[notconverged])
-            dm_err[notconverged] = torch.linalg.norm(dDS[notconverged], ord="fro", dim=(1, 2))
+            Eelec_new[active] = elec_energy(P[active], F[active], Hcore[active])
+            err[active] = torch.abs(Eelec_new[active] - Eelec[active])
+            dm_err[active] = torch.linalg.norm(dDS[active], ord="fro", dim=(1, 2))
             max_dm_err = torch.max(dm_err)
-            Eelec[notconverged] = Eelec_new[notconverged]
+            Eelec[active] = Eelec_new[active]
             notconverged = err > eps
+            active = notconverged.nonzero().squeeze(1)
             max_err = torch.max(err)
-            Nnot = torch.sum(notconverged).item()
+            Nnot = active.numel()
 
             if debug:
                 print(
