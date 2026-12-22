@@ -14,11 +14,11 @@ def normal_modes(molecule, energy):
     Returns
     -------
     frequencies_cm1 : torch.Tensor
-        A 1D tensor of vibrational frequencies (in cm⁻¹), sorted in ascending order,
-        excluding the six near‐zero modes (3 translations + 3 rotations).
+        A 1D tensor of vibrational frequencies (in cm⁻¹), sorted in ascending order, with imaginary frequencies
+        negative. The rigid-body modes (3 translations + 3 rotations, or 2 for a linear molecule) are projected out.
     modes : torch.Tensor
-        A tensor of shape (3*N_atoms, 3*N_atoms–6). Each column is a mass‐weighted normal‐mode
-        eigenvector in Cartesian coordinates (after removing the first six non‐vibrational modes).
+        A tensor of shape (3*N_atoms, 3*N_atoms–6) (3*N_atoms–5 for a linear molecule). Each column is a
+        mass‐weighted normal‐mode eigenvector in Cartesian coordinates.
 
     Notes
     -----
@@ -64,50 +64,43 @@ def normal_modes(molecule, energy):
         # Flatten and store in row i of H
         H[i, :] = grad2_i.view(-1)
 
-    # === 3) Retrieve atomic masses ===
-    masses = molecule.const.mass[molecule.species].squeeze()
-
-    # === 4) Build 3N mass vector (mass repeated for x, y, z) ===
-    # e.g. [m₁, m₁, m₁, m₂, m₂, m₂, ...]
-    mass_vector = masses.repeat_interleave(3)  # shape: (3*N_atoms,)
-
-    # === 5) Construct mass‐weighted Hessian: H_w = M^(−1/2) H M^(−1/2) ===
-    sqrt_mass = torch.sqrt(mass_vector)  # shape: (3N,)
-    # Use broadcasting to divide each element: H_w[i,j] = H[i,j] / (√m_i * √m_j)
+    # === 3) Mass-weighted Hessian of the real (non-padded) atoms ===
+    species = molecule.species.reshape(-1)
+    real = species > 0
+    dof = real.repeat_interleave(3)
+    masses = molecule.const.mass[species][real]
+    sqrt_mass = torch.sqrt(masses.repeat_interleave(3))
+    H = 0.5 * (H + H.T)[dof][:, dof]  # autograd rows are symmetric only up to roundoff
     H_mass = H / (sqrt_mass[:, None] * sqrt_mass[None, :])
 
-    # === 6) Diagonalize the symmetric mass‐weighted Hessian ===
-    # eigvals: shape (3N,), modes: shape (3N, 3N)
-    eigvals, modes = torch.linalg.eigh(H_mass)
+    # === 4) Rigid-body subspace: 3 translations + 3 rotations (2 for a linear molecule) ===
+    # Projecting it out explicitly, instead of dropping the six lowest eigenvalues, keeps imaginary modes
+    # (which sort below the zero modes) and the bending mode of a linear molecule.
+    xyz = coords.detach().reshape(-1, 3)[real]
+    xyz = xyz - (masses[:, None] * xyz).sum(0) / masses.sum()
+    eye = torch.eye(3, dtype=dtype, device=device)
+    translations = (sqrt_mass.view(-1, 3) * eye[:, None, :]).reshape(3, -1)
+    rotations = (sqrt_mass.view(-1, 1)[::3] * torch.cross(eye[:, None, :], xyz[None], dim=-1)).reshape(3, -1)
+    rigid = torch.cat((translations, rotations))  # (6, 3N)
+    U, sv, _ = torch.linalg.svd(rigid.T, full_matrices=True)
+    n_rigid = int((sv > 1.0e-8 * sv[0]).sum())
+    internal = U[:, n_rigid:]  # orthonormal basis of the vibrational subspace
+    if internal.shape[1] == 0:
+        raise ValueError("The molecule has no vibrational modes.")
 
-    # === 7) Convert eigenvalues → frequencies (cm⁻¹) ===
-    # eigval is in the units of eV/Å²/amu.
-    # Conversion to cm-1: sqrt(eV/Å²/amu) → cm⁻¹ = 521.470898 (approx).
+    # === 5) Diagonalize in the vibrational subspace ===
+    eigvals, vecs = torch.linalg.eigh(internal.T @ H_mass @ internal)
+
+    # === 6) Eigenvalues (eV/Å²/amu) to frequencies in cm⁻¹; imaginary modes are reported as negative numbers ===
     conv_factor = 521.470898
+    frequencies_cm1 = conv_factor * torch.sign(eigvals) * torch.sqrt(eigvals.abs())
+    vib_modes = (
+        internal @ vecs
+    )  # mass-weighted Cartesian eigenvectors, one per column, in ascending frequency
 
-    # Eliminate small/negative numerical noise before taking sqrt
-    eigvals_clipped = torch.clamp(eigvals, min=0.0)
-
-    # We expect 6 near‐zero modes (3 translations + 3 rotations). Check that we have >6 total modes:
-    if eigvals_clipped.numel() <= 6:
-        raise ValueError(
-            f"Only {eigvals_clipped.numel()} eigenvalues found; need at least 7 to extract vibrational modes."
-        )
-
-    # Discard first six modes (indices 0..5), keep indices 6..end
-    # Compute frequencies in cm⁻¹: ω = conv_factor * sqrt(λ)
-    frequencies_cm1 = conv_factor * torch.sqrt(eigvals_clipped[6:])
-
-    # Sort frequencies in ascending order for nicer output
-    frequencies_cm1, sort_idx = torch.sort(frequencies_cm1)
-
-    # Extract the corresponding eigenvectors (columns) for vibrational modes
-    # modes has shape (3N, 3N); we skip the first 6 columns, then reorder by sort_idx
-    vib_modes = modes[:, 6:][:, sort_idx]  # shape: (3N, 3N−6)
-
-    # === 9) Nicely format and print frequencies ===
+    # === 7) Print ===
     freq_list = frequencies_cm1.cpu().numpy().tolist()
-    print("Vibrational Frequencies (cm⁻¹):")
+    print("Vibrational Frequencies (cm⁻¹, negative = imaginary):")
     for i, freq in enumerate(freq_list, start=1):
         print(f"  Mode {i:3d}: {freq:12.6f}")
 
