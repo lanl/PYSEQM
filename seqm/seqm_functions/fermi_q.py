@@ -12,11 +12,9 @@ def Fermi_Q(H0, T, Nocc, nHeavy, nHydro, kB):
     max_iter = 64
     if H0.dtype == torch.float64:
         occ_tol = 1e-9
-        entropy_eps = 1e-14
         tiny = 1e-30
     elif H0.dtype == torch.float32:
         occ_tol = 1e-5
-        entropy_eps = 1e-7
         tiny = 1e-20
     else:
         raise RuntimeError("H0 must be float32 or float64")
@@ -60,10 +58,10 @@ def Fermi_Q(H0, T, Nocc, nHeavy, nHydro, kB):
     D0 = X @ QQ.transpose(1, 2)  # [B,norb_full,norb_full]
     D0 = 2.0 * unpack(D0, nHeavy.to(torch.long), nHydro.to(torch.long), H0.shape[-1])
 
-    # Entropy: only where eps < f < 1-eps; avoid log(0)
-    mask_S = (Fe_vec > entropy_eps) & ((1.0 - Fe_vec) > entropy_eps)  # [B,M]
-    p_safe = Fe_vec.masked_fill(~mask_S, 0.5)
-    S_terms = -kB * (p_safe * torch.log(p_safe) + (1.0 - p_safe) * torch.log(1.0 - p_safe))
-    S = (S_terms * mask_S.to(dtype)).sum(dim=1)  # [B]
+    # Entropy -kB*sum(f ln f + (1-f) ln(1-f)) with f = sigmoid(-x); ln f = -softplus(x) stays finite when f underflows
+    x = torch.where(Occ_mask > 0, beta * (e - mu), 0.0)
+    softplus = torch.nn.functional.softplus
+    S_terms = kB * (torch.sigmoid(-x) * softplus(x) + torch.sigmoid(x) * softplus(-x))
+    S = (S_terms * Occ_mask).sum(dim=1)  # [B]
 
     return D0, S, QQ, e, Fe_vec, mu, Occ_mask
