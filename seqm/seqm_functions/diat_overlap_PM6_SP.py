@@ -4,8 +4,6 @@ import torch as th
 
 from seqm.utils.torch_compile import optional_compile_function
 
-from .two_elec_two_center_int import rotate_to_bond_frame
-
 _set_dispatch = None
 
 
@@ -381,16 +379,13 @@ def diatom_overlap_rotate(terms, xij):
     npairs = xij.shape[0]
     di = th.zeros((npairs, 4, 4), dtype=xij.dtype, device=xij.device)
 
-    rot = rotate_to_bond_frame(xij)
-    rot = rot.transpose(1, 2)
-
     di[..., 0, 0] = S111
-    c0 = rot[:, :, 0]
-    di[:, 1:, 0] = S211.unsqueeze(1) * c0
-    di[:, 0, 1:] = -S121.unsqueeze(1) * c0
-    M = th.stack([-S221, S222, S222], dim=1)  # (N, 3)
-    B = rot * M.unsqueeze(1)  # (N, 3, 3)
-    di[:, 1:, 1:] = th.bmm(B, rot.transpose(1, 2))
+    di[:, 1:, 0] = S211.unsqueeze(1) * xij
+    di[:, 0, 1:] = -S121.unsqueeze(1) * xij
+    # p-p block: -S221 L + S222 P, with L = v v^T and P = 1 - v v^T
+    L = xij.unsqueeze(2) * xij.unsqueeze(1)
+    eye = th.eye(3, dtype=xij.dtype, device=xij.device)
+    di[:, 1:, 1:] = S222.view(-1, 1, 1) * eye - (S221 + S222).view(-1, 1, 1) * L
     return di
 
 

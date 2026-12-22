@@ -38,7 +38,7 @@ def pair_directions(xij):
     """Direction-only ingredients: the rotation to the diatomic frame."""
     rot = rotate_to_bond_frame(xij)
     rot_t = rot.transpose(1, 2)
-    return {"rot": rot, "rot_t": rot_t, "direction": rot_t[:, :, 0]}
+    return {"rot": rot, "rot_t": rot_t, "direction": xij}
 
 
 def _pair_geometry(molecule, idxi, idxj, ni, nj, xij, rij):
