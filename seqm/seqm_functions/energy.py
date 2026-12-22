@@ -198,18 +198,16 @@ def pair_bond_parameters(alp, chi, ni, nj):
     return xfac.abs() > 1e-5, alpb, xfac
 
 
-def gaussian_core_core(method, rija, ni, nj, idxi, idxj, K, L, M, xfac=None, derivative=False):
+def gaussian_core_core(method, rija, ni, nj, idxi, idxj, K, L, M, xfac=None):
     """
-    Sum over the Gaussians of both atoms of K*exp(-L*(r-M)^2) for each pair, shape (npairs,); with derivative=True
-    shape (2, npairs), the second row being the sum of K*L*(r-M)*exp(-L*(r-M)^2).
+    Sum over the Gaussians of both atoms of K*exp(-L*(r-M)^2) for each pair, shape (npairs,).
     As in MOPAC's ccrep, pairs with xfac > 1e-4 have no Gaussians, and for AM1/RM1 boron bonded to H, C or a halogen
     uses two special Gaussians instead of its own.
     """
 
     def terms(K, L, M, r):
         d = r[:, None] - M
-        g = K * torch.exp(-L * d * d)
-        return torch.stack((g.sum(dim=1), (g * L * d).sum(dim=1))) if derivative else g.sum(dim=1)
+        return (K * torch.exp(-L * d * d)).sum(dim=1)
 
     total_i, total_j = terms(K[idxi], L[idxi], M[idxi], rija), terms(K[idxj], L[idxj], M[idxj], rija)
     boron = method in {"AM1", "RM1"} and bool(((ni == 5) | (nj == 5)).any())

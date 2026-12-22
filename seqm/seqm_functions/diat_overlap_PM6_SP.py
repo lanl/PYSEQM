@@ -47,29 +47,6 @@ def diatom_overlap_local_terms(ni, nj, rij, zeta_a, zeta_b, qn_int):
     # output di: overlap matrix between AOs from atom i an j, shape (npairs, 4,4)
     # 0,1,2,3: sigma, px, py, pz
 
-    # not needed, the rotation uses the bond frame
-    # xy = th.norm(xij[...,:2],dim=1)
-    #
-    #
-    # tmp = th.where(xij[...,2]<0.0,th.tensor(-1.0,dtype=dtype, device=device), \
-    #       th.where(xij[...,2]>0.0,th.tensor(1.0,dtype=dtype, device=device), \
-    #       th.tensor(0.0,dtype=dtype, device=device)))
-    #
-    # cond_xy = xy>=1.0e-10
-    # ca = tmp.clone()
-    # ca[cond_xy] = xij[cond_xy,0]/xy[cond_xy]
-    #
-    # cb = th.where(xy>=1.0e-10, xij[...,2], tmp)  #xij is a unti vector already
-    # sa = th.zeros_like(xy)
-    #
-    # sa[cond_xy] = xij[cond_xy,1]/xy[cond_xy]
-    # #sb = th.where(xy>=1.0e-10, xy/rij, th.tensor(0.0,dtype=dtype))
-    # sb = th.where(xy>=1.0e-10, xy, th.tensor(0.0,dtype=dtype, device=device))
-    ################################
-    # ok to use th.where here as postion doesn't require grad
-    # if update to do MD, ca, cb, sa, sb should be chaneged to the indexing version
-    ################################
-
     # overlap matrix in the local frame
     # first row  - first row  : ii = 1, jcall = 2
     # first row  - second row : ii = 2, jcall = 3
@@ -386,6 +363,19 @@ def diatom_overlap_rotate(terms, xij):
     L = xij.unsqueeze(2) * xij.unsqueeze(1)
     eye = th.eye(3, dtype=xij.dtype, device=xij.device)
     di[:, 1:, 1:] = S222.view(-1, 1, 1) * eye - (S221 + S222).view(-1, 1, 1) * L
+    return di
+
+
+def axial_block_derivative(row, col, vv, xij, dxij):
+    """
+    Direction derivative, shaped (npairs, 3, 4, 4), of an s/p block with [0, 1:] = row v, [1:, 0] = col v and
+    [1:, 1:] = vv v v^T + const. ``dxij[n, c]`` is d xij[n] / d coordinate c.
+    """
+    di = th.zeros((xij.shape[0], 3, 4, 4), dtype=xij.dtype, device=xij.device)
+    di[:, :, 0, 1:] = row.view(-1, 1, 1) * dxij
+    di[:, :, 1:, 0] = col.view(-1, 1, 1) * dxij
+    outer = dxij.unsqueeze(3) * xij.view(-1, 1, 1, 3)
+    di[:, :, 1:, 1:] = vv.view(-1, 1, 1, 1) * (outer + outer.transpose(2, 3))
     return di
 
 

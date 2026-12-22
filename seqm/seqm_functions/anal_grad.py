@@ -3,9 +3,9 @@ from torch import pow
 
 from .cal_par import sp_additive_terms
 from .constants import a0, ev
-from .diat_overlap_PM6_SP import diatom_overlap_local_terms, diatom_overlap_rotate
+from .diat_overlap_PM6_SP import axial_block_derivative, diatom_overlap_local_terms, diatom_overlap_rotate
 from .dispersion import dispersion_pair_grad
-from .energy import gaussian_core_core, pair_bond_parameters, pair_nuclear_energy
+from .energy import pair_nuclear_energy
 from .fock import EMAT_SCALE_4, UPPER_IDX0_4, UPPER_IDX1_4, WEIGHT_10, K_ind_4, _cached_index, _cached_tensor
 from .om1_overlap import diatom_overlap_matrix_OM1, diatom_resonance_matrix_OM1
 from .om1_pair_backend import omx_rotate_local_terms
@@ -24,7 +24,6 @@ from .two_elec_two_center_int import (
 )
 
 delta = 5e-6  # delta for finite difference calcs
-_VECTORIZED_SP_DERIVATIVES = True
 
 
 def _rotate_sp_derivatives(rotXH, rot, rot_derXH, rot_der, riXH, ri, riXH_x, ri_x):
@@ -386,9 +385,6 @@ def omx_threebody_ortho_grad(
     return grad
 
 
-repeat_tensor = lambda x: torch.cat([x, x])
-
-
 def w_derivative_numerical(mol, Xij, w_x_new):
     """Finite-difference derivative of the s/p two-center integrals and core attractions (fills ``w_x_new``)."""
     if mol.has_d:
@@ -424,114 +420,43 @@ def w_derivative_numerical(mol, Xij, w_x_new):
     return derivatives["e1b"], derivatives["e2a"]
 
 
-def core_core_der_fd(mol, method, gam, parameters):
+def core_core_der(mol, gam, w_x, method, parameters):
     """
-    Core-core repulsion derivative by finite differences. The energy depends on the pair distance only, so
-    only the radial term of ``_radial_rotation_derivative`` is nonzero (``gam`` is held fixed).
+    Core-core repulsion derivative with respect to the position of atom i. The energy depends on the pair distance
+    and on gam = (ss|ss), whose derivative is ``w_x[:, :, 0, 0]``.
     """
-    idxi_ = repeat_tensor(mol.idxi)
-    idxj_ = repeat_tensor(mol.idxj)
-    rho_0 = 0.5 * ev / mol.parameters["g_ss"]
-    rho0xi = rho_0[idxi_]
-    rho0xj = rho_0[idxj_]
-    rho_core = mol.parameters["rho_core"]
-    A = rho_core[idxi_] != 0.000
-    B = rho_core[idxj_] != 0.000
-    rho0xi[A] = rho_core[idxi_][A]
-    rho0xj[B] = rho_core[idxj_][B]
-    ni_, nj_, alp, chi, gam_ = (repeat_tensor(t) for t in (mol.ni, mol.nj, mol.alp, mol.chi, gam))
+    rho0xi = rho0xj = None
+    if method in {"PM6", "PM6_SP", "PM6_SP_STAR"}:
+        rho_core = mol.parameters["rho_core"]
+        rho0 = torch.where(rho_core != 0.0, rho_core, 0.5 * ev / mol.parameters["g_ss"])
+        rho0xi, rho0xj = rho0[mol.idxi], rho0[mol.idxj]
 
-    def local_at(r):
+    with torch.enable_grad():
+        rij = mol.rij.detach().requires_grad_()
+        gam = gam.detach().requires_grad_()
         energy = pair_nuclear_energy(
             None,
             mol.const,
             mol.nmol,
-            ni_,
-            nj_,
-            idxi_,
-            idxj_,
-            r,
+            mol.ni,
+            mol.nj,
+            mol.idxi,
+            mol.idxj,
+            rij,
             rho0xi,
             rho0xj,
-            alp,
-            chi,
-            gam_,
+            mol.alp,
+            mol.chi,
+            gam,
             method=method,
             parameters=parameters,
         )
-        return {"energy": energy}
-
-    Xij = mol.xij * mol.rij.unsqueeze(1) * a0
-    return _radial_rotation_derivative(local_at, lambda local, units: local, Xij)["energy"]
-
-
-def core_core_der(mol, gam, w_x, method, parameters):
-    if method == "PM6" or method == "PM6_SP" or method == "PM6_SP_STAR":
-        return core_core_der_fd(mol, method, gam, parameters)
-    ni = mol.ni
-    nj = mol.nj
-    idxi = mol.idxi
-    idxj = mol.idxj
-    xij = mol.xij
-    rij = mol.rij
-    rija = rij * a0
-    Xij = xij * rij.unsqueeze(1) * a0
-    alpha = parameters[0]
-    const = mol.const
-    tore = const.tore  # Charges
-    ZAZB = tore[ni] * tore[nj]
-    # special case for N-H and O-H
-    XH = ((ni == 7) | (ni == 8)) & (nj == 1)
-    t2 = torch.zeros_like(rij)
-    tmp = torch.exp(-alpha[idxi] * rija)
-    t2[~XH] = tmp[~XH]
-    t2[XH] = tmp[XH] * rija[XH]
-    t3 = torch.exp(-alpha[idxj] * rija)
-    g = 1.0 + t2 + t3
-
-    # For MNDO, core-core term is ZAZB*(SASA|SBSB)*g, where g=1+exp(-alpha_A*RAB)+exp(-alpha_B*RAB)
-    prefactor = alpha[idxi]
-    prefactor[XH] = prefactor[XH] * rija[XH] - 1.0
-    t3 = alpha[idxj] * t3
-    minus_dg = prefactor * tmp + t3
-    # pairs with MOPAC pair parameters (alpb, xfac) use g = 1 + 2*xfac*exp(-alpb*RAB) instead
-    xfac = None
-    if (bond := pair_bond_parameters(mol.alp, mol.chi, ni, nj)) is not None:
-        has_bond, alpb, xfac = bond
-        bond_term = 2.0 * xfac * torch.exp(-alpb * rija)
-        g = torch.where(has_bond, 1.0 + bond_term, g)
-        minus_dg = torch.where(has_bond, alpb * bond_term, minus_dg)
-    coreTerm = ZAZB * gam / rija * minus_dg
-    # The derivative of the core-core term is ZAZB*(SASA|SBSB)*dg/dx + ZAZB*g*d(SASA|SBSB)/dx
-    # Here we calculate the first term, i.e., ZAZB*(SASA|SBSB)*dg/dx
-    pair_grad = coreTerm.unsqueeze(1) * Xij
-    # Here we add the second term in the derivative for MNDO, i.e., ZAZB*g*d(SASA|SBSB)/dx
-    pair_grad.add_((ZAZB * g).unsqueeze(1) * w_x[:, :, 0, 0])
-    if method == "MNDO":
-        return pair_grad
-
-    # if method=='PM6':
-    #     # Here we don't have the MNDO term, so pair_grad has to be reinitialized
-    #     pair_grad.zero_()
-
-    # For AM1 and PM3, in addition to the MNDO term we also have
-    # two gaussian terms for PM3
-    # 3~4 terms for AM1
-    _, K, L, M = parameters
-    # K, L , M shape (natoms,2 or 4)
-    inv_rija = rija.reciprocal()
-    inv_rija3 = torch.pow(inv_rija, 3)
-    t4 = ZAZB * inv_rija
-    gauss, gauss_der = gaussian_core_core(method, rija, ni, nj, idxi, idxj, K, L, M, xfac, derivative=True)
-    pair_grad.add_((ZAZB * inv_rija3 * gauss).unsqueeze(1) * Xij)
-    pair_grad.add_((2.0 * t4 * inv_rija * gauss_der).unsqueeze(1) * Xij)
-    if method in {"PM3", "AM1", "RM1"}:
-        return pair_grad
-    # Put PM6 specific grad here
-    # if method=='PM6':
-    #       return pair_grad
-    else:
-        raise ValueError("Supported Method: MNDO, AM1, RM1, PM3")
+        dE_dr, dE_dgam = torch.autograd.grad(energy.sum(), (rij, gam), allow_unused=True)
+    # r is in bohr, and Xij = Xj - Xi, so the derivative with respect to atom i is -dE/dr * xij
+    pair_grad = -(dE_dr / a0).unsqueeze(1) * mol.xij
+    if dE_dgam is not None:
+        pair_grad = pair_grad + dE_dgam.unsqueeze(1) * w_x[:, :, 0, 0]
+    return pair_grad
 
 
 def w_der(const, Z, tore, ni, nj, w_x, rij, xij, Xij, idxi, idxj, gss, gpp, gp2, hsp, zetas, zetap, riXH, ri):
@@ -609,7 +534,12 @@ def overlap_der_raw(overlap_x, idxi, idxj, rij, Xij, ni, nj, zeta, qn_int):
         def rotate(local, units):
             return {"overlap": diatom_overlap_rotate(local["terms"], units)}
 
-        overlap_x[pairs] = _radial_rotation_derivative(local_at, rotate, Xij[pairs])["overlap"]
+        def direction_derivative(local, units, dunits):
+            _, S211, S121, S221, S222 = local["terms"].unbind(1)
+            return {"overlap": axial_block_derivative(-S121, S211, -(S221 + S222), units, dunits)}
+
+        derivative = _radial_rotation_derivative(local_at, rotate, Xij[pairs], direction_derivative)
+        overlap_x[pairs] = derivative["overlap"]
 
 
 def overlap_der_finiteDiff(overlap_KAB_x, idxi, idxj, rij, Xij, beta, ni, nj, zeta, qn_int):
@@ -922,142 +852,6 @@ def der_TETCILF(
     # RI(22) = PP * (QXXQXX -QXXQYY)
     ri_x[..., 22 - 1] = 0.03125 * term * (qxxqxx - qxxqyy).unsqueeze(1)
 
-    # We have the derivatives of the 2-center-2-elec integrals in the local frame
-    # In the local frame for p-orbitals we have p-sigma (along the axis) ,p-pi,p-pi' (perpendicular to the axis)
-    # But in the molecular frame we have px,py,pz which are rotations of p-sigma, p-pi, p-pi'
-    # The p orbitals rotate just like the coordinate frame, so the rotation matrix is easy to express
-    # We now make the rotation matrix and its derivative for the p-orbitals
-
-    # rot = torch.zeros(r0.shape[0], 3, 3, device=device, dtype=dtype)
-    # rot_der = torch.zeros(r0.shape[0], 3, 3, 3, device=device, dtype=dtype)
-    #
-    # rxy2 = torch.square(Xij[:, 0]) + torch.square(Xij[:, 1])
-    # # ryz2 = torch.square(Xij[:, 1]) + torch.square(Xij[:, 2])
-    # # rxz2 = torch.square(Xij[:, 0]) + torch.square(Xij[:, 2])
-    # axis_tolerance = 1e-12
-    # onerij = 1.0 / a0 / r0
-    #
-    # # Xalign = ryz2 < axis_tolerance
-    # # Yalign = rxz2 < axis_tolerance
-    # Zalign = rxy2 < axis_tolerance
-    # # Noalign = ~(Xalign | Yalign | Zalign)
-    # Noalign = ~(Zalign)
-    # # if torch.any(Zalign):
-    # #     print(f"Unfortunately z-axes align for {xij.shape[0]+ ~Noalign.sum() + 1}/{xij.shape[0]} pairs. This may cause some numerical instabilities in the derivative of two-electron integrals")
-    #
-    # xij_ = -xij[Noalign, ...]
-    # rot[Noalign, 0, :] = xij_
-    # onerxy = 1.0 / torch.sqrt(rxy2[Noalign])
-    # rxy_over_rab = (torch.sqrt(rxy2) / r0)[Noalign] / a0
-    # rab_over_rxy = a0 * r0[Noalign] * onerxy
-    # rab_over_rxy_sq = torch.square(rab_over_rxy)
-    #
-    # # The (1,0) element of the rotation matrix is -Y/sqrt(X^2+Y^2)*sign(X). If X (=xi-xj) is zero then there is a discontinuity in the sign function
-    # # and hence the derivative will not exist. So I'm printing a warning that there might be numerical errors here
-    # # Similaryly the (1,1) element of the rotation matrix is abs(X/sqrt(X^2+Y^2)). Again, the derivative of abs(X) will not exist when X=0, and hence this
-    # # will lead to errors.
-    #
-    # # if torch.any(xij_[:, 0] == 0):
-    # #     print(
-    # #         "WARNING: The x component of the pair distance is zero. This could lead to instabilities in the derivative of the rotation matrix becuase it is discontinuous at this point"
-    # #     )
-    #
-    # # As a quick-fix, I will add a small number (eps) when calculating sign(X) to avoid the aforementioned instability
-    # rot[Noalign, 1, 0] = -xij_[:, 1] * rab_over_rxy
-    # rot[Noalign, 1, 1] = xij_[:, 0] * rab_over_rxy
-    #
-    # rot[Noalign, 2, 0] = xij_[:, 0] * xij_[:, 2] * rab_over_rxy
-    # rot[Noalign, 2, 1] = xij_[:, 1] * xij_[:, 2] * rab_over_rxy
-    # rot[Noalign, 2, 2] = -rxy_over_rab
-    #
-    # # Derivative of the rotation matrix
-    # termX = xij_[:, 0] * onerij[Noalign]
-    # termY = xij_[:, 1] * onerij[Noalign]
-    # termZ = xij_[:, 2] * onerij[Noalign]
-    # # term = Xij[Noalign,:]*onerij.unsqueeze(1)
-    # rot_der[Noalign, 0, 0, 0] = onerij[Noalign] - xij_[:, 0] * termX
-    # rot_der[Noalign, 0, 0, 1] = -xij_[:, 0] * termY
-    # rot_der[Noalign, 0, 0, 2] = -xij_[:, 0] * termZ
-    #
-    # rot_der[Noalign, 1, 0, 0] = -xij_[:, 1] * termX
-    # rot_der[Noalign, 1, 0, 1] = onerij[Noalign] - xij_[:, 1] * termY
-    # rot_der[Noalign, 1, 0, 2] = -xij_[:, 1] * termZ
-    #
-    # rot_der[Noalign, 2, 0, 0] = -xij_[:, 2] * termX
-    # rot_der[Noalign, 2, 0, 1] = -xij_[:, 2] * termY
-    # rot_der[Noalign, 2, 0, 2] = onerij[Noalign] - xij_[:, 2] * termZ
-    #
-    # rot_der[Noalign, 0, 2, 2] = -xij_[:, 0] * onerxy - rot[Noalign, 2, 2] * termX
-    # rot_der[Noalign, 1, 2, 2] = -xij_[:, 1] * onerxy - rot[Noalign, 2, 2] * termY
-    # rot_der[Noalign, 2, 2, 2] = -rot[Noalign, 2, 2] * termZ
-    #
-    # rot_der[Noalign, 0, 1, 0] = -rot[Noalign, 1, 1] * rot[Noalign, 1, 0] * onerxy
-    # rot_der[Noalign, 1, 1, 0] = -torch.square(rot[Noalign, 1, 1]) * onerxy
-    # # # Sanity check because openmopac (and hence NEXMD) do this differently. I want to make sure our expressions give the same result
-    # # tolerance = 1e-8
-    # # assert torch.allclose(rot_der[Noalign,0,1,0],-rot_der[Noalign,1,0,0]*rab_over_rxy+rot[Noalign,0,1]*rot_der[Noalign,0,2,2]*rab_over_rxy_sq,atol=tolerance)
-    # # assert torch.allclose(rot_der[Noalign,1,1,0],-rot_der[Noalign,1,0,1]*rab_over_rxy+rot[Noalign,0,1]*rot_der[Noalign,1,2,2]*rab_over_rxy_sq,atol=tolerance)
-    # # assert torch.all(torch.abs(-rot_der[Noalign,1,0,2]*rab_over_rxy+rot[Noalign,0,1]*rot_der[Noalign,2,2,2]*rab_over_rxy_sq)<tolerance)
-    #
-    # rot_der[Noalign, 0, 1, 1] = torch.square(rot[Noalign, 1, 0]) * onerxy
-    # rot_der[Noalign, 1, 1, 1] = rot[Noalign, 1, 1] * rot[Noalign, 1, 0] * onerxy
-    # # # Sanity check because openmopac (and hence NEXMD) do this differently. I want to make sure our expressions give the same result
-    # # tolerance = 1e-8
-    # # mopacs = rot_der[Noalign,0,0,0]*rab_over_rxy-rot[Noalign,0,0]*rot_der[Noalign,0,2,2]*rab_over_rxy_sq
-    # # mine = rot_der[Noalign,0,1,1]
-    # # assert torch.allclose(mine,mopacs,atol=tolerance)
-    # # assert torch.allclose(rot_der[Noalign,1,1,1],rot_der[Noalign,0,0,1]*rab_over_rxy-rot[Noalign,0,0]*rot_der[Noalign,1,2,2]*rab_over_rxy_sq,atol=tolerance)
-    # # assert torch.all(torch.abs(rot_der[Noalign,0,0,2]*rab_over_rxy-rot[Noalign,0,0]*rot_der[Noalign,2,2,2]*rab_over_rxy_sq)<tolerance)
-    #
-    # rot_der[Noalign, 0, 2, 0] = xij_[:, 2] * rot_der[Noalign, 0, 0, 0] * rab_over_rxy + xij_[:, 0] * rot_der[
-    #     Noalign, 2, 0, 0] * rab_over_rxy + xij_[:, 0] * xij_[:, 2] * rot_der[Noalign, 0, 2, 2] * rab_over_rxy_sq
-    # rot_der[Noalign, 1, 2, 0] = -torch.prod(xij_, dim=1) * (onerxy + rab_over_rxy_sq * onerxy)
-    # rot_der[Noalign, 2, 2, 0] = termX * rxy_over_rab
-    #
-    # rot_der[Noalign, 0, 2, 1] = rot_der[Noalign, 1, 2, 0]
-    # rot_der[Noalign, 1, 2, 1] = xij_[:, 2] * rot_der[Noalign, 1, 0, 1] * rab_over_rxy + xij_[:, 1] * rot_der[
-    #     Noalign, 2, 0, 1] * rab_over_rxy + xij_[:, 1] * xij_[:, 2] * rot_der[Noalign, 1, 2, 2] * rab_over_rxy_sq
-    # rot_der[Noalign, 2, 2, 1] = termY * rxy_over_rab
-    #
-    # rot[Zalign, 0, 2] = torch.sign(-xij[Zalign, 2])
-    # rot[Zalign, 1, 1] = rot[Zalign, 0, 2]
-    # rot[Zalign, 2, 0] = 1.0
-    # # rot_der[Zalign, 0, 0, 0] = onerij[Zalign]
-    # # rot_der[Zalign, 0, 2, 2] = -onerij[Zalign]
-    # # rot_der[Zalign, 1, 0, 1] = onerij[Zalign]
-    # # rot_der[Zalign, 1, 1, 2] = -rot[Zalign, 0, 2] * onerij[Zalign]
-    #
-    # # rot[Xalign, 0, 0] = torch.sign(-xij[Xalign, 0])
-    # # rot[Xalign, 1, 1] = rot[Xalign, 0, 0]
-    # # rot[Xalign, 2, 2] = 1.0
-    # # rot_der[Xalign, 1, 0, 1] = onerij[Xalign]
-    # # rot_der[Xalign, 1, 1, 0] = -onerij[Xalign]
-    # # rot_der[Xalign, 2, 0, 2] = onerij[Xalign]
-    # # rot_der[Xalign, 2, 2, 0] = -rot[Xalign, 0, 0] * onerij[Xalign]
-    #
-    # # rot[Yalign, 0, 1] = torch.sign(-xij[Yalign, 1])
-    # # rot[Yalign, 1, 0] = -rot[Yalign, 0, 1]
-    # # rot[Yalign, 2, 2] = 1.0
-    # # rot_der[Yalign, 0, 0, 0] = onerij[Yalign]
-    # # rot_der[Yalign, 0, 1, 1] = onerij[Yalign]
-    # # rot_der[Yalign, 2, 0, 2] = onerij[Yalign]
-    # # rot_der[Yalign, 2, 2, 1] = -rot[Yalign, 0, 1] * onerij[Yalign]
-
-    # v = -xij
-    # v.requires_grad_()
-    # rot = rotate_to_bond_frame(v)
-    # rot_der = torch.zeros(r0.shape[0], 3, 3, 3, device=device, dtype=dtype)
-    # for j in range(3):
-    #     # build a batched “direction” d with 1’s in coordinate j
-    #     d = torch.zeros_like(v)
-    #     d[:, j] = 1.0
-    #
-    #     # jvp returns (r, dr) where dr = (∂r/∂v) ⋅ d, shape = (n,3,3)
-    #     _, dr = jvp(rotate_to_bond_frame, (v,), (d,), create_graph=True)
-    #
-    #     # dr[i,a,b] == ∂r[i,a,b] / ∂v[i,j]
-    #     rot_der[:, j, :, :] = dr
-
     v = -xij
     rot, rot_der = rotate_to_bond_frame(v, calculate_gradient=True)
 
@@ -1070,460 +864,19 @@ def der_TETCILF(
     J_uv = (I - v.unsqueeze(-1) * v.unsqueeze(-2)) * inv_r0_a0
     rot_der = torch.einsum("nbij,nba->naij", rot_der, J_uv)  # (n,4,3)
 
-    # print(f"rot mat orthogonality: {torch.sum(rot@rot.transpose(1,2))}, with 3*natoms is {rot.shape[0]*3}")
-    #
-    # print(f"rot der check zero: {torch.sum(rot_der[:,0,...]@rot.transpose(1,2)+rot@rot_der[:,0,...].transpose(1,2))}")
-    # print(f"rot der check zero: {torch.sum(rot_der[:,1,...]@rot.transpose(1,2)+rot@rot_der[:,1,...].transpose(1,2))}")
-    # print(f"rot der check zero: {torch.sum(rot_der[:,2,...]@rot.transpose(1,2)+rot@rot_der[:,2,...].transpose(1,2))}")
-
     rotXH = rot[XH, ...]
     rot = rot[XX, ...]
     rot_derXH = rot_der[XH, ...]
     rot_der = rot_der[XX, ...]
 
-    if _VECTORIZED_SP_DERIVATIVES:
-        wXH_x, w_x = _rotate_sp_derivatives(rotXH, rot, rot_derXH, rot_der, riXH, ri, riXH_x, ri_x)
-
-        w_x_final[HH, :, 0, 0] = riHH_x
-        w_x_final[XH, :, :, 0] = wXH_x
-        w_x_final[XX, ...] = w_x
-        return
-
-    w_x = torch.zeros(ri.shape[0], 3, 100, device=device, dtype=dtype)
-    wXH_x = torch.zeros(XH.sum(), 3, 10, device=device, dtype=dtype)
-
-    idx = -1
-    idxXH = 0
-    for kk in range(0, 4):
-        k = kk - 1
-        for ll in range(0, kk + 1):
-            l = ll - 1
-            for mm in range(0, 4):
-                m = mm - 1
-                for nn in range(0, mm + 1):
-                    n = nn - 1
-                    idx = idx + 1
-                    if kk == 0:
-                        if mm == 0:
-                            # (ss|ss)
-                            w_x[..., idx] = ri_x[..., 0]
-                            wXH_x[..., idxXH] = riXH_x[..., 0]
-                            idxXH = idxXH + 1
-                        elif nn == 0:
-                            # (ss|ps)
-                            w_x[..., idx] = (
-                                ri_x[..., 4] * rot[:, None, 0, m] + ri[:, None, 4] * rot_der[:, :, 0, m]
-                            )
-                        else:
-                            # (ss|pp)
-                            w_x[..., idx] = (
-                                ri_x[..., 10] * (rot[:, 0, m] * rot[:, 0, n]).unsqueeze(1)
-                                + ri[:, None, 10]
-                                * (
-                                    rot_der[:, :, 0, m] * rot[:, None, 0, n]
-                                    + rot[:, None, 0, m] * rot_der[:, :, 0, n]
-                                )
-                                + ri_x[..., 11]
-                                * (rot[:, 1, m] * rot[:, 1, n] + rot[:, 2, m] * rot[:, 2, n]).unsqueeze(1)
-                                + ri[:, None, 11]
-                                * (
-                                    rot_der[:, :, 1, m] * rot[:, None, 1, n]
-                                    + rot_der[:, :, 2, m] * rot[:, None, 2, n]
-                                    + rot[:, None, 1, m] * rot_der[:, :, 1, n]
-                                    + rot[:, None, 2, m] * rot_der[:, :, 2, n]
-                                )
-                            )
-
-                    elif ll == 0:
-                        if mm == 0:
-                            # (ps|ss)
-                            w_x[..., idx] = (
-                                ri_x[..., 1] * rot[:, None, 0, k] + ri[:, None, 1] * rot_der[:, :, 0, k]
-                            )
-                            wXH_x[..., idxXH] = (
-                                riXH_x[..., 1] * rotXH[:, None, 0, k]
-                                + riXH[:, None, 1] * rot_derXH[:, :, 0, k]
-                            )
-                            idxXH = idxXH + 1
-                        elif nn == 0:
-                            # (ps|ps)
-                            w_x[..., idx] = (
-                                ri_x[..., 5] * (rot[:, 0, k] * rot[:, 0, m]).unsqueeze(1)
-                                + ri[:, None, 5]
-                                * (
-                                    rot_der[:, :, 0, k] * rot[:, None, 0, m]
-                                    + rot[:, None, 0, k] * rot_der[:, :, 0, m]
-                                )
-                                + ri_x[..., 6]
-                                * (rot[:, 1, k] * rot[:, 1, m] + rot[:, 2, k] * rot[:, 2, m]).unsqueeze(1)
-                                + ri[:, None, 6]
-                                * (
-                                    rot_der[:, :, 1, k] * rot[:, None, 1, m]
-                                    + rot_der[:, :, 2, k] * rot[:, None, 2, m]
-                                    + rot[:, None, 1, k] * rot_der[:, :, 1, m]
-                                    + rot[:, None, 2, k] * rot_der[:, :, 2, m]
-                                )
-                            )
-                        else:
-                            # (ps|pp)
-                            w_x[..., idx] = (
-                                ri_x[..., 12] * (rot[:, 0, k] * rot[:, 0, n] * rot[:, 0, m]).unsqueeze(1)
-                                + ri[:, None, 12]
-                                * (
-                                    rot_der[:, :, 0, k] * (rot[:, 0, n] * rot[:, 0, m]).unsqueeze(1)
-                                    + rot_der[:, :, 0, n] * (rot[:, 0, k] * rot[:, 0, m]).unsqueeze(1)
-                                    + rot_der[:, :, 0, m] * (rot[:, 0, n] * rot[:, 0, k]).unsqueeze(1)
-                                )
-                                + ri_x[..., 13]
-                                * (
-                                    (rot[:, 1, m] * rot[:, 1, n] + rot[:, 2, m] * rot[:, 2, n]) * rot[:, 0, k]
-                                ).unsqueeze(1)
-                                + ri[:, None, 13]
-                                * (
-                                    (rot[:, 1, m] * rot[:, 1, n] + rot[:, 2, m] * rot[:, 2, n]).unsqueeze(1)
-                                    * rot_der[:, :, 0, k]
-                                    + (
-                                        rot_der[:, :, 1, m] * rot[:, None, 1, n]
-                                        + rot[:, None, 1, m] * rot_der[:, :, 1, n]
-                                        + rot_der[:, :, 2, m] * rot[:, None, 2, n]
-                                        + rot[:, None, 2, m] * rot_der[:, :, 2, n]
-                                    )
-                                    * rot[:, None, 0, k]
-                                )
-                                + ri_x[..., 14]
-                                * (
-                                    rot[:, 1, k] * (rot[:, 1, n] * rot[:, 0, m] + rot[:, 1, m] * rot[:, 0, n])
-                                    + rot[:, 2, k]
-                                    * (rot[:, 2, m] * rot[:, 0, n] + rot[:, 2, n] * rot[:, 0, m])
-                                ).unsqueeze(1)
-                                + ri[:, None, 14]
-                                * (
-                                    rot_der[:, :, 1, k]
-                                    * (rot[:, 1, n] * rot[:, 0, m] + rot[:, 1, m] * rot[:, 0, n]).unsqueeze(1)
-                                    + rot[:, None, 1, k]
-                                    * (
-                                        rot_der[:, :, 1, m] * rot[:, None, 0, n]
-                                        + rot[:, None, 1, m] * rot_der[:, :, 0, n]
-                                        + rot_der[:, :, 1, n] * rot[:, None, 0, m]
-                                        + rot[:, None, 1, n] * rot_der[:, :, 0, m]
-                                    )
-                                    + rot_der[:, :, 2, k]
-                                    * (rot[:, 2, n] * rot[:, 0, m] + rot[:, 2, m] * rot[:, 0, n]).unsqueeze(1)
-                                    + rot[:, None, 2, k]
-                                    * (
-                                        rot_der[:, :, 2, n] * rot[:, None, 0, m]
-                                        + rot[:, None, 2, n] * rot_der[:, :, 0, m]
-                                        + rot_der[:, :, 2, m] * rot[:, None, 0, n]
-                                        + rot[:, None, 2, m] * rot_der[:, :, 0, n]
-                                    )
-                                )
-                            )
-                            pass
-                    else:
-                        if mm == 0:
-                            # (pp|ss)
-                            w_x[..., idx] = (
-                                ri_x[..., 2] * (rot[:, 0, k] * rot[:, 0, l]).unsqueeze(1)
-                                + ri[:, None, 2]
-                                * (
-                                    rot_der[:, :, 0, k] * rot[:, None, 0, l]
-                                    + rot[:, None, 0, k] * rot_der[:, :, 0, l]
-                                )
-                                + ri_x[..., 3]
-                                * (rot[:, 1, k] * rot[:, 1, l] + rot[:, 2, k] * rot[:, 2, l]).unsqueeze(1)
-                                + ri[:, None, 3]
-                                * (
-                                    rot_der[:, :, 1, k] * rot[:, None, 1, l]
-                                    + rot_der[:, :, 2, k] * rot[:, None, 2, l]
-                                    + rot[:, None, 1, k] * rot_der[:, :, 1, l]
-                                    + rot[:, None, 2, k] * rot_der[:, :, 2, l]
-                                )
-                            )
-                            wXH_x[..., idxXH] = (
-                                riXH_x[..., 2] * (rotXH[:, 0, k] * rotXH[:, 0, l]).unsqueeze(1)
-                                + riXH[:, None, 2]
-                                * (
-                                    rot_derXH[:, :, 0, k] * rotXH[:, None, 0, l]
-                                    + rotXH[:, None, 0, k] * rot_derXH[:, :, 0, l]
-                                )
-                                + riXH_x[..., 3]
-                                * (
-                                    rotXH[:, 1, k] * rotXH[:, 1, l] + rotXH[:, 2, k] * rotXH[:, 2, l]
-                                ).unsqueeze(1)
-                                + riXH[:, None, 3]
-                                * (
-                                    rot_derXH[:, :, 1, k] * rotXH[:, None, 1, l]
-                                    + rot_derXH[:, :, 2, k] * rotXH[:, None, 2, l]
-                                    + rotXH[:, None, 1, k] * rot_derXH[:, :, 1, l]
-                                    + rotXH[:, None, 2, k] * rot_derXH[:, :, 2, l]
-                                )
-                            )
-                            idxXH = idxXH + 1
-                        elif nn == 0:
-                            # (pp|ps)
-                            w_x[..., idx] = (
-                                ri_x[..., 7] * (rot[:, 0, k] * rot[:, 0, l] * rot[:, 0, m]).unsqueeze(1)
-                                + ri[:, None, 7]
-                                * (
-                                    rot_der[:, :, 0, k] * (rot[:, 0, l] * rot[:, 0, m]).unsqueeze(1)
-                                    + rot_der[:, :, 0, l] * (rot[:, 0, k] * rot[:, 0, m]).unsqueeze(1)
-                                    + rot_der[:, :, 0, m] * (rot[:, 0, l] * rot[:, 0, k]).unsqueeze(1)
-                                )
-                                + ri_x[..., 8]
-                                * (
-                                    (rot[:, 1, k] * rot[:, 1, l] + rot[:, 2, k] * rot[:, 2, l]) * rot[:, 0, m]
-                                ).unsqueeze(1)
-                                + ri[:, None, 8]
-                                * (
-                                    (rot[:, 1, k] * rot[:, 1, l] + rot[:, 2, k] * rot[:, 2, l]).unsqueeze(1)
-                                    * rot_der[:, :, 0, m]
-                                    + (
-                                        rot_der[:, :, 1, k] * rot[:, None, 1, l]
-                                        + rot[:, None, 1, k] * rot_der[:, :, 1, l]
-                                        + rot_der[:, :, 2, k] * rot[:, None, 2, l]
-                                        + rot[:, None, 2, k] * rot_der[:, :, 2, l]
-                                    )
-                                    * rot[:, None, 0, m]
-                                )
-                                + ri_x[..., 9]
-                                * (
-                                    rot[:, 0, k] * (rot[:, 1, l] * rot[:, 1, m] + rot[:, 2, l] * rot[:, 2, m])
-                                    + rot[:, 0, l]
-                                    * (rot[:, 1, k] * rot[:, 1, m] + rot[:, 2, k] * rot[:, 2, m])
-                                ).unsqueeze(1)
-                                + ri[:, None, 9]
-                                * (
-                                    rot_der[:, :, 0, k]
-                                    * (rot[:, 1, l] * rot[:, 1, m] + rot[:, 2, l] * rot[:, 2, m]).unsqueeze(1)
-                                    + rot[:, None, 0, k]
-                                    * (
-                                        rot_der[:, :, 1, l] * rot[:, None, 1, m]
-                                        + rot[:, None, 2, l] * rot_der[:, :, 2, m]
-                                        + rot_der[:, :, 1, m] * rot[:, None, 1, l]
-                                        + rot[:, None, 2, m] * rot_der[:, :, 2, l]
-                                    )
-                                    + rot_der[:, :, 0, l]
-                                    * (rot[:, 1, k] * rot[:, 1, m] + rot[:, 2, k] * rot[:, 2, m]).unsqueeze(1)
-                                    + rot[:, None, 0, l]
-                                    * (
-                                        rot_der[:, :, 1, k] * rot[:, None, 1, m]
-                                        + rot[:, None, 2, k] * rot_der[:, :, 2, m]
-                                        + rot_der[:, :, 1, m] * rot[:, None, 1, k]
-                                        + rot[:, None, 2, m] * rot_der[:, :, 2, k]
-                                    )
-                                )
-                            )
-
-                        else:
-                            # (pp|pp)
-                            w_x[..., idx] = (
-                                ri_x[..., 16 - 1]
-                                * (rot[:, 0, k] * rot[:, 0, l] * rot[:, 0, m] * rot[:, 0, n]).unsqueeze(1)
-                                + ri[:, None, 16 - 1]
-                                * (
-                                    rot_der[:, :, 0, k]
-                                    * (rot[:, 0, l] * rot[:, 0, m] * rot[:, 0, n]).unsqueeze(1)
-                                    + rot_der[:, :, 0, l]
-                                    * (rot[:, 0, k] * rot[:, 0, m] * rot[:, 0, n]).unsqueeze(1)
-                                    + rot_der[:, :, 0, m]
-                                    * (rot[:, 0, k] * rot[:, 0, l] * rot[:, 0, n]).unsqueeze(1)
-                                    + (rot[:, 0, k] * rot[:, 0, l] * rot[:, 0, m]).unsqueeze(1)
-                                    * rot_der[:, :, 0, n]
-                                )
-                                + ri_x[..., 17 - 1]
-                                * (
-                                    (rot[:, 1, k] * rot[:, 1, l] + rot[:, 2, k] * rot[:, 2, l])
-                                    * rot[:, 0, m]
-                                    * rot[:, 0, n]
-                                ).unsqueeze(1)
-                                + ri[:, None, 17 - 1]
-                                * (
-                                    (
-                                        rot_der[:, :, 1, k] * rot[:, None, 1, l]
-                                        + rot[:, None, 1, k] * rot_der[:, :, 1, l]
-                                        + rot_der[:, :, 2, k] * rot[:, None, 2, l]
-                                        + rot[:, None, 2, k] * rot_der[:, :, 2, l]
-                                    )
-                                    * (rot[:, 0, m] * rot[:, 0, n]).unsqueeze(1)
-                                    + (rot[:, 1, k] * rot[:, 1, l] + rot[:, 2, k] * rot[:, 2, l]).unsqueeze(1)
-                                    * (
-                                        rot_der[:, :, 0, m] * rot[:, None, 0, n]
-                                        + rot[:, None, 0, m] * rot_der[:, :, 0, n]
-                                    )
-                                )
-                                + ri_x[..., 18 - 1]
-                                * (
-                                    rot[:, 0, k]
-                                    * rot[:, 0, l]
-                                    * (rot[:, 1, m] * rot[:, 1, n] + rot[:, 2, m] * rot[:, 2, n])
-                                ).unsqueeze(1)
-                                + ri[:, None, 18 - 1]
-                                * (
-                                    (
-                                        rot_der[:, :, 0, k] * rot[:, None, 0, l]
-                                        + rot[:, None, 0, k] * rot_der[:, :, 0, l]
-                                    )
-                                    * (rot[:, 1, m] * rot[:, 1, n] + rot[:, 2, m] * rot[:, 2, n]).unsqueeze(1)
-                                    + (rot[:, 0, k] * rot[:, 0, l]).unsqueeze(1)
-                                    * (
-                                        rot_der[:, :, 1, m] * rot[:, None, 1, n]
-                                        + rot[:, None, 1, m] * rot_der[:, :, 1, n]
-                                        + rot_der[:, :, 2, m] * rot[:, None, 2, n]
-                                        + rot[:, None, 2, m] * rot_der[:, :, 2, n]
-                                    )
-                                )
-                            )
-                            w_x[..., idx] += (
-                                ri_x[..., 19 - 1]
-                                * (
-                                    rot[:, 1, k] * rot[:, 1, l] * rot[:, 1, m] * rot[:, 1, n]
-                                    + rot[:, 2, k] * rot[:, 2, l] * rot[:, 2, m] * rot[:, 2, n]
-                                ).unsqueeze(1)
-                                + ri[:, None, 19 - 1]
-                                * (
-                                    rot_der[:, :, 1, k]
-                                    * (rot[:, 1, l] * rot[:, 1, m] * rot[:, 1, n]).unsqueeze(1)
-                                    + rot_der[:, :, 1, l]
-                                    * (rot[:, 1, k] * rot[:, 1, m] * rot[:, 1, n]).unsqueeze(1)
-                                    + rot_der[:, :, 1, m]
-                                    * (rot[:, 1, k] * rot[:, 1, l] * rot[:, 1, n]).unsqueeze(1)
-                                    + (rot[:, 1, k] * rot[:, 1, l] * rot[:, 1, m]).unsqueeze(1)
-                                    * rot_der[:, :, 1, n]
-                                    + rot_der[:, :, 2, k]
-                                    * (rot[:, 2, l] * rot[:, 2, m] * rot[:, 2, n]).unsqueeze(1)
-                                    + rot_der[:, :, 2, l]
-                                    * (rot[:, 2, k] * rot[:, 2, m] * rot[:, 2, n]).unsqueeze(1)
-                                    + rot_der[:, :, 2, m]
-                                    * (rot[:, 2, k] * rot[:, 2, l] * rot[:, 2, n]).unsqueeze(1)
-                                    + (rot[:, 2, k] * rot[:, 2, l] * rot[:, 2, m]).unsqueeze(1)
-                                    * rot_der[:, :, 2, n]
-                                )
-                                + ri_x[..., 20 - 1]
-                                * (
-                                    rot[:, 0, k]
-                                    * (
-                                        rot[:, 0, m]
-                                        * (rot[:, 1, l] * rot[:, 1, n] + rot[:, 2, l] * rot[:, 2, n])
-                                        + rot[:, 0, n]
-                                        * (rot[:, 1, l] * rot[:, 1, m] + rot[:, 2, l] * rot[:, 2, m])
-                                    )
-                                    + rot[:, 0, l]
-                                    * (
-                                        rot[:, 0, m]
-                                        * (rot[:, 1, k] * rot[:, 1, n] + rot[:, 2, k] * rot[:, 2, n])
-                                        + rot[:, 0, n]
-                                        * (rot[:, 1, k] * rot[:, 1, m] + rot[:, 2, k] * rot[:, 2, m])
-                                    )
-                                ).unsqueeze(1)
-                            )
-                            #      TO AVOID COMPILER DIFFICULTIES THIS IS DIVIDED
-                            temp1 = (
-                                rot_der[:, :, 0, k]
-                                * (
-                                    rot[:, 0, m] * (rot[:, 1, l] * rot[:, 1, n] + rot[:, 2, l] * rot[:, 2, n])
-                                    + rot[:, 0, n]
-                                    * (rot[:, 1, l] * rot[:, 1, m] + rot[:, 2, l] * rot[:, 2, m])
-                                ).unsqueeze(1)
-                                + rot_der[:, :, 0, l]
-                                * (
-                                    rot[:, 0, m] * (rot[:, 1, k] * rot[:, 1, n] + rot[:, 2, k] * rot[:, 2, n])
-                                    + rot[:, 0, n]
-                                    * (rot[:, 1, k] * rot[:, 1, m] + rot[:, 2, k] * rot[:, 2, m])
-                                ).unsqueeze(1)
-                                + rot[:, None, 0, k]
-                                * (
-                                    rot_der[:, :, 0, m]
-                                    * (rot[:, 1, l] * rot[:, 1, n] + rot[:, 2, l] * rot[:, 2, n]).unsqueeze(1)
-                                    + rot_der[:, :, 0, n]
-                                    * (rot[:, 1, l] * rot[:, 1, m] + rot[:, 2, l] * rot[:, 2, m]).unsqueeze(1)
-                                )
-                                + rot[:, None, 0, l]
-                                * (
-                                    rot_der[:, :, 0, m]
-                                    * (rot[:, 1, k] * rot[:, 1, n] + rot[:, 2, k] * rot[:, 2, n]).unsqueeze(1)
-                                    + rot_der[:, :, 0, n]
-                                    * (rot[:, 1, k] * rot[:, 1, m] + rot[:, 2, k] * rot[:, 2, m]).unsqueeze(1)
-                                )
-                            )
-                            temp2 = rot[:, None, 0, k] * (
-                                rot[:, None, 0, m]
-                                * (
-                                    rot_der[:, :, 1, l] * rot[:, None, 1, n]
-                                    + rot[:, None, 1, l] * rot_der[:, :, 1, n]
-                                    + rot_der[:, :, 2, l] * rot[:, None, 2, n]
-                                    + rot[:, None, 2, l] * rot_der[:, :, 2, n]
-                                )
-                                + rot[:, None, 0, n]
-                                * (
-                                    rot_der[:, :, 1, l] * rot[:, None, 1, m]
-                                    + rot[:, None, 1, l] * rot_der[:, :, 1, m]
-                                    + rot_der[:, :, 2, l] * rot[:, None, 2, m]
-                                    + rot[:, None, 2, l] * rot_der[:, :, 2, m]
-                                )
-                            ) + rot[:, None, 0, l] * (
-                                rot[:, None, 0, m]
-                                * (
-                                    rot_der[:, :, 1, k] * rot[:, None, 1, n]
-                                    + rot[:, None, 1, k] * rot_der[:, :, 1, n]
-                                    + rot_der[:, :, 2, k] * rot[:, None, 2, n]
-                                    + rot[:, None, 2, k] * rot_der[:, :, 2, n]
-                                )
-                                + rot[:, None, 0, n]
-                                * (
-                                    rot_der[:, :, 1, k] * rot[:, None, 1, m]
-                                    + rot[:, None, 1, k] * rot_der[:, :, 1, m]
-                                    + rot_der[:, :, 2, k] * rot[:, None, 2, m]
-                                    + rot[:, None, 2, k] * rot_der[:, :, 2, m]
-                                )
-                            )
-                            w_x[..., idx] += ri[:, None, 20 - 1] * (temp1 + temp2)
-                            w_x[..., idx] += ri_x[..., 21 - 1] * (
-                                rot[:, 1, k] * rot[:, 1, l] * rot[:, 2, m] * rot[:, 2, n]
-                                + rot[:, 2, k] * rot[:, 2, l] * rot[:, 1, m] * rot[:, 1, n]
-                            ).unsqueeze(1) + ri[:, None, 21 - 1] * (
-                                rot_der[:, :, 1, k]
-                                * (rot[:, 1, l] * rot[:, 2, m] * rot[:, 2, n]).unsqueeze(1)
-                                + rot_der[:, :, 1, l]
-                                * (rot[:, 1, k] * rot[:, 2, m] * rot[:, 2, n]).unsqueeze(1)
-                                + rot_der[:, :, 2, m]
-                                * (rot[:, 1, k] * rot[:, 1, l] * rot[:, 2, n]).unsqueeze(1)
-                                + (rot[:, 1, k] * rot[:, 1, l] * rot[:, 2, m]).unsqueeze(1)
-                                * rot_der[:, :, 2, n]
-                                + rot_der[:, :, 2, k]
-                                * (rot[:, 2, l] * rot[:, 1, m] * rot[:, 1, n]).unsqueeze(1)
-                                + rot_der[:, :, 2, l]
-                                * (rot[:, 2, k] * rot[:, 1, m] * rot[:, 1, n]).unsqueeze(1)
-                                + rot_der[:, :, 1, m]
-                                * (rot[:, 2, k] * rot[:, 2, l] * rot[:, 1, n]).unsqueeze(1)
-                                + (rot[:, 2, k] * rot[:, 2, l] * rot[:, 1, m]).unsqueeze(1)
-                                * rot_der[:, :, 1, n]
-                            )
-                            w_x[..., idx] += ri_x[..., 22 - 1] * (
-                                (rot[:, 1, k] * rot[:, 2, l] + rot[:, 2, k] * rot[:, 1, l])
-                                * (rot[:, 1, m] * rot[:, 2, n] + rot[:, 2, m] * rot[:, 1, n])
-                            ).unsqueeze(1) + ri[:, None, 22 - 1] * (
-                                (
-                                    rot_der[:, :, 1, k] * rot[:, None, 2, l]
-                                    + rot[:, None, 1, k] * rot_der[:, :, 2, l]
-                                    + rot_der[:, :, 2, k] * rot[:, None, 1, l]
-                                    + rot[:, None, 2, k] * rot_der[:, :, 1, l]
-                                )
-                                * (rot[:, 1, m] * rot[:, 2, n] + rot[:, 2, m] * rot[:, 1, n]).unsqueeze(1)
-                                + (rot[:, 1, k] * rot[:, 2, l] + rot[:, 2, k] * rot[:, 1, l]).unsqueeze(1)
-                                * (
-                                    rot_der[:, :, 1, m] * rot[:, None, 2, n]
-                                    + rot[:, None, 1, m] * rot_der[:, :, 2, n]
-                                    + rot_der[:, :, 2, m] * rot[:, None, 1, n]
-                                    + rot[:, None, 2, m] * rot_der[:, :, 1, n]
-                                )
-                            )
+    wXH_x, w_x = _rotate_sp_derivatives(rotXH, rot, rot_derXH, rot_der, riXH, ri, riXH_x, ri_x)
 
     w_x_final[HH, :, 0, 0] = riHH_x
     w_x_final[XH, :, :, 0] = wXH_x
-    w_x_final[XX, ...] = w_x.reshape(ri.shape[0], 3, 10, 10)
+    w_x_final[XX, ...] = w_x
 
 
-def _radial_rotation_derivative(local_at, rotate, Xij):
+def _radial_rotation_derivative(local_at, rotate, Xij, direction_derivative=None):
     """
     Derivative with respect to the position of atom i of quantities ``q = rotate(L(r), direction)``, where
     ``L`` is a dict of local-frame tensors that depend on the pair distance only and ``rotate`` is linear in
@@ -1543,6 +896,9 @@ def _radial_rotation_derivative(local_at, rotate, Xij):
     rotate(local, units) : callable
         ``units`` are pair unit vectors (m, 3); returns a dict of tensors with a leading pair axis of size m.
         Entries that do not depend on the direction may simply be returned as they are.
+    direction_derivative(local, units, dunits) : callable, optional
+        Analytic d rotate / d Xij, shaped (npairs, 3, ...), for some of the keys of ``rotate``; the others use the
+        finite difference. ``dunits[n, c]`` is d units[n] / d Xij[n, c].
     Xij : (npairs, 3) displacement of atom j from atom i, in Angstrom.
 
     Returns a dict of tensors shaped (npairs, 3, ...).
@@ -1563,17 +919,28 @@ def _radial_rotation_derivative(local_at, rotate, Xij):
 
     slope_rotated = rotate(slope, unit)
 
+    direction = {}
+    if direction_derivative is not None:
+        eye = torch.eye(3, dtype=Xij.dtype, device=Xij.device)
+        direction = direction_derivative(
+            mid, unit, (eye - unit[:, :, None] * unit[:, None, :]) / norm[:, None, None]
+        )
+    finite_difference = bool(slope_rotated.keys() - direction.keys())
+
     results = {}
     for c in range(3):
-        step = torch.zeros_like(Xij)
-        step[:, c] = delta
-        # Xij = Xj - Xi, so moving atom i by +delta means subtracting delta from Xij.
-        displaced = torch.cat([Xij - step, Xij + step])
-        rotated = rotate(mid_twice, displaced / torch.norm(displaced, dim=1, keepdim=True))
+        if finite_difference:
+            step = torch.zeros_like(Xij)
+            step[:, c] = delta
+            # Xij = Xj - Xi, so moving atom i by +delta means subtracting delta from Xij.
+            displaced = torch.cat([Xij - step, Xij + step])
+            rotated = rotate(mid_twice, displaced / torch.norm(displaced, dim=1, keepdim=True))
         g = dr_dX[:, c]
-        for key, value in rotated.items():
-            radial = g.view(-1, *([1] * (value.dim() - 1))) * slope_rotated[key]
-            results.setdefault(key, [None] * 3)[c] = _central_diff(value, npairs) - radial
+        for key, value in slope_rotated.items():
+            radial = g.view(-1, *([1] * (value.dim() - 1))) * value
+            # the finite difference is with respect to atom i, the analytic derivative with respect to Xij
+            derivative = -direction[key][:, c] if key in direction else _central_diff(rotated[key], npairs)
+            results.setdefault(key, [None] * 3)[c] = derivative - radial
     return {key: torch.stack(values, dim=1) for key, values in results.items()}
 
 
@@ -1615,7 +982,15 @@ def _omx_pair_derivatives(molecule, Xij, ni, nj, idxi, idxj, method, with_pair=T
             out["core_semi"] = local["core_semi"]
         return out
 
-    return _radial_rotation_derivative(local_at, rotate, Xij)
+    def direction_derivative(local, units, dunits):
+        t = local["t_local"]
+        out = {"B": axial_block_derivative(t[:, 1], t[:, 2], t[:, 3] - t[:, 4], units, dunits)}
+        if with_overlap:
+            t = local["s_local"]
+            out["S"] = axial_block_derivative(t[:, 1], t[:, 2], t[:, 3] - t[:, 4], units, dunits)
+        return out
+
+    return _radial_rotation_derivative(local_at, rotate, Xij, direction_derivative)
 
 
 def _central_diff(t, npairs):
