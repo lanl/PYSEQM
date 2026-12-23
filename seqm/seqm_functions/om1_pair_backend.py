@@ -501,8 +501,9 @@ def omx_pair_local_terms(
     }
 
 
-def omx_rotate_local_terms(local, rot, rot_t):
+def omx_rotate_local_terms(local, rot):
     """Rotate the local-frame terms to the molecular frame: ``w`` (npairs, 10, 10), ``e1b``/``e2a`` (npairs, 4, 4)."""
+    rot_t = rot.transpose(1, 2)
     return {
         "w": _om1_rotate_w_batch(local["scaled_ri"], rot),
         "e1b": _om1_rotate_core_columns_batch(local["core"][:, :, 0], rot_t),

@@ -168,15 +168,10 @@ def _bond_frame(u):
     return rotate_to_bond_frame(u).transpose(1, 2)[:, :, [1, 2, 0]]
 
 
-def _rotation_matrices(frame, nbf):
-    """Block-diagonal (s, p, d) representation of the frame rotation, shape (npairs, nbf, nbf)."""
+def _rotation_matrices(frame):
+    """Block-diagonal (s, p, d) representation of the frame rotation, shape (npairs, 9, 9)."""
     dtype, device = frame.dtype, frame.device
     npairs = frame.shape[0]
-    if nbf == 4:
-        rot = th.zeros((npairs, 4, 4), dtype=dtype, device=device)
-        rot[:, 0, 0] = 1.0
-        rot[:, 1:4, 1:4] = frame
-        return rot
     mats = th.as_tensor(M_D_GLOBAL, dtype=dtype, device=device)
     coef = th.as_tensor(C_D_GLOBAL, dtype=dtype, device=device)
     norm = th.as_tensor(NORM_D_GLOBAL, dtype=dtype, device=device)
@@ -261,5 +256,16 @@ def diatom_overlap_matrixD(ni, nj, xij, rij, zeta_a, zeta_b, qn_int, qnD_int, qn
         for ia, ib in zip(_LOCAL_INDEX[la][m], _LOCAL_INDEX[lb][m]):
             s_loc[:, ia, ib] = value
 
-    rot = _rotation_matrices(_bond_frame(xij), nbf)
+    if nbf == 4:
+        # axial symmetry: with local orbitals (pi1, pi2, sigma) the p-p block is pi*1 + (sigma - pi)*u u^T
+        s = th.empty_like(s_loc)
+        s[:, 0, 0] = s_loc[:, 0, 0]
+        s[:, 0, 1:] = s_loc[:, 0, 3, None] * xij
+        s[:, 1:, 0] = s_loc[:, 3, 0, None] * xij
+        s[:, 1:, 1:] = (
+            s_loc[:, 1, 1, None, None] * th.eye(3, dtype=dtype, device=device)
+            + (s_loc[:, 3, 3] - s_loc[:, 1, 1])[:, None, None] * xij[:, :, None] * xij[:, None, :]
+        )
+        return s
+    rot = _rotation_matrices(_bond_frame(xij))
     return rot @ s_loc @ rot.transpose(1, 2)

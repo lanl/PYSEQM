@@ -9,7 +9,7 @@ from .energy import pair_nuclear_energy
 from .fock import EMAT_SCALE_4, UPPER_IDX0_4, UPPER_IDX1_4, WEIGHT_10, K_ind_4, _cached_index, _cached_tensor
 from .om1_overlap import diatom_overlap_matrix_OM1, diatom_resonance_matrix_OM1
 from .om1_pair_backend import omx_rotate_local_terms
-from .om2_hcore import build_omx_ortho_cache, build_omx_radial_context, omx_cor_difference, pair_directions
+from .om2_hcore import build_omx_ortho_cache, build_omx_radial_context, omx_cor_difference
 from .omx_utils import blocks_to_dense, dense_to_blocks
 from .two_elec_two_center_int import (
     _pair_rotation_matrix,
@@ -24,6 +24,7 @@ from .two_elec_two_center_int import (
 )
 
 delta = 5e-6  # delta for finite difference calcs
+repeat_tensor = lambda x: torch.cat([x, x])  # used by sedacs.hamiltonian
 
 
 def _rotate_sp_derivatives(rotXH, rot, rot_derXH, rot_der, riXH, ri, riXH_x, ri_x):
@@ -970,14 +971,11 @@ def _omx_pair_derivatives(molecule, Xij, ni, nj, idxi, idxj, method, with_pair=T
         return local
 
     def rotate(local, units):
-        directions = pair_directions(units)
-        out = {"B": diatom_resonance_matrix_OM1(units, local["t_local"], directions["direction"])}
+        out = {"B": diatom_resonance_matrix_OM1(units, local["t_local"], units)}
         if with_overlap:
-            out["S"] = diatom_overlap_matrix_OM1(
-                units, None, directions["direction"], None, None, local["s_local"]
-            )
+            out["S"] = diatom_overlap_matrix_OM1(units, None, units, None, None, local["s_local"])
         if with_pair:
-            out.update(omx_rotate_local_terms(local, directions["rot"], directions["rot_t"]))
+            out.update(omx_rotate_local_terms(local, rotate_to_bond_frame(units)))
             out["fko"] = local["fko"]  # radial only
             out["core_semi"] = local["core_semi"]
         return out

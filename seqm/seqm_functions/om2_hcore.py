@@ -34,18 +34,6 @@ def _pair_radial(molecule, idxi, idxj, ni, nj, rij):
     }
 
 
-def pair_directions(xij):
-    """Direction-only ingredients: the rotation to the diatomic frame."""
-    rot = rotate_to_bond_frame(xij)
-    rot_t = rot.transpose(1, 2)
-    return {"rot": rot, "rot_t": rot_t, "direction": xij}
-
-
-def _pair_geometry(molecule, idxi, idxj, ni, nj, xij, rij):
-    """Geometry-dependent pair ingredients shared by the Hcore build, the gradients and the ortho cache."""
-    return {**_pair_radial(molecule, idxi, idxj, ni, nj, rij), **pair_directions(xij)}
-
-
 def _local_terms(molecule, method, idxi, idxj, ni, nj, rij, radial):
     atoms = atom_gaussian_data(molecule.parameters.get("_omx_basis_data"))
     return omx_pair_local_terms(
@@ -83,26 +71,26 @@ def build_omx_pair_context(molecule, method, idxi, idxj, ni, nj, xij, rij, with_
     Pair Hcore terms (``pair``), resonance and (OM2/OM3) overlap blocks of every atom pair.
     ``with_pair=False`` skips the two-center integral terms for callers that only need overlap/resonance.
     """
-    geo = _pair_geometry(molecule, idxi, idxj, ni, nj, xij, rij)
+    geo = _pair_radial(molecule, idxi, idxj, ni, nj, rij)
 
     pair = None
     if with_pair:
         local = _local_terms(molecule, method, idxi, idxj, ni, nj, rij, geo)
-        pair = omx_rotate_local_terms(local, geo["rot"], geo["rot_t"])
+        pair = omx_rotate_local_terms(local, rotate_to_bond_frame(xij))
         pair["fko"] = local["fko"]
         if method == "OM2":
             pair["core_semi"] = local["core_semi"]
 
     context = {
         "pair": pair,
-        "pair_resonance": diatom_resonance_matrix_OM1(xij, geo["t_local"], geo["direction"]),
+        "pair_resonance": diatom_resonance_matrix_OM1(xij, geo["t_local"], xij),
         "pair_overlap": None,
         "pi": geo["pi"],
         "pj": geo["pj"],
     }
     if method in {"OM2", "OM3"}:
         context["pair_overlap"] = diatom_overlap_matrix_OM1(
-            xij, rij, geo["direction"], geo["basis_i"], geo["basis_j"], geo["s_local"]
+            xij, rij, xij, geo["basis_i"], geo["basis_j"], geo["s_local"]
         )
     return context
 
@@ -117,12 +105,10 @@ def _symmetric_pair_blocks(molecule, pair_blocks):
 
 def build_omx_ortho_cache(molecule):
     """Overlap/resonance blocks at the current geometry (the OM2/OM3 orthogonalisation gradient needs them)."""
-    geo = _pair_geometry(
-        molecule, molecule.idxi, molecule.idxj, molecule.ni, molecule.nj, molecule.xij, molecule.rij
-    )
-    resonance = diatom_resonance_matrix_OM1(molecule.xij, geo["t_local"], geo["direction"])
+    geo = _pair_radial(molecule, molecule.idxi, molecule.idxj, molecule.ni, molecule.nj, molecule.rij)
+    resonance = diatom_resonance_matrix_OM1(molecule.xij, geo["t_local"], molecule.xij)
     overlap = diatom_overlap_matrix_OM1(
-        molecule.xij, molecule.rij, geo["direction"], geo["basis_i"], geo["basis_j"], geo["s_local"]
+        molecule.xij, molecule.rij, molecule.xij, geo["basis_i"], geo["basis_j"], geo["s_local"]
     )
     return {
         "S5": _symmetric_pair_blocks(molecule, overlap),
