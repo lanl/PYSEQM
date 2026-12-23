@@ -431,25 +431,19 @@ def rotate(ni,nj,xij,rij,tore,da,db, qa,qb, dpa, dpb, dsa, dsb, dda, ddb, rho0a,
         fill(e1bD, YY, coreYY[..., 45:90], 9)
 
 
-        ########## XX ##########
+        # pairs without a d atom only fill the transposed 10x10 corner; d pairs are rotated from their own blocks
+        wcRotated = torch.zeros(rij.shape[0], 45, 45, dtype=dtype, device=device)
+        wcRotated[HH, 0, 0] = wHH
+        wcRotated[XH, 0, :10] = wXH
+        wcRotated[XX, :10, :10] = w.reshape((-1, 10, 10)).transpose(1, 2)
 
-
-
-        wc  = torch.zeros(rij.shape[0],45,45,dtype=dtype, device=device)
-
-        wc[YH,0,:45] = riYH
-        wc[YX,:10,:45] = riYX.reshape((-1,10,45))
-        wc[YY] = riYY.reshape((-1,45,45))
-
-
-        wc[HH,0,0] = wHH
-        wc[XH,:10,0] = wXH
-        wc[XX,:10,:10] = w.reshape((-1,10,10))
-
-        wcRotated = wc.clone()
-
-        wcRotated[~KK,...,...] = torch.transpose(wc[~KK,...,...],1,2)
-        wcRotated[KK,...,...] = Rotate2Center2Electron(wc[KK,...,...],dRotationMatrix[KK,...,...])
+        wc = torch.zeros(int(KK.sum()), 45, 45, dtype=dtype, device=device)
+        wc[YH[KK], 0, :45] = riYH
+        wc[YX[KK], :10, :45] = riYX.reshape((-1, 10, 45))
+        wc[YY[KK]] = riYY.reshape((-1, 45, 45))
+        wc[(XH & KK)[KK], :10, 0] = wXH[KK[XH]]  # XH and XX also contain the pairs with a d atom
+        wc[(XX & KK)[KK], :10, :10] = w.reshape((-1, 10, 10))[KK[XX]]
+        wcRotated[KK] = Rotate2Center2Electron(wc, dRotationMatrix[KK])
 
         return wcRotated, e1bD, e2aD, None, None
     wc  = torch.zeros(rij.shape[0],10,10,dtype=dtype, device=device)
