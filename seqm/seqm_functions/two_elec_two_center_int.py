@@ -431,11 +431,12 @@ def rotate(ni,nj,xij,rij,tore,da,db, qa,qb, dpa, dpb, dsa, dsb, dda, ddb, rho0a,
         fill(e1bD, YY, coreYY[..., 45:90], 9)
 
 
-        # pairs without a d atom only fill the transposed 10x10 corner; d pairs are rotated from their own blocks
-        wcRotated = torch.zeros(rij.shape[0], 45, 45, dtype=dtype, device=device)
-        wcRotated[HH, 0, 0] = wHH
-        wcRotated[XH, 0, :10] = wXH
-        wcRotated[XX, :10, :10] = w.reshape((-1, 10, 10)).transpose(1, 2)
+        # w is returned flat: the 10x10 blocks of the pairs without a d atom, then the 45x45 blocks of the d pairs
+        # (both transposed, as prepare_two_center expects them)
+        wsp = torch.zeros(rij.shape[0], 10, 10, dtype=dtype, device=device)
+        wsp[HH, 0, 0] = wHH
+        wsp[XH, :, 0] = wXH
+        wsp[XX] = w.reshape((-1, 10, 10))
 
         wc = torch.zeros(int(KK.sum()), 45, 45, dtype=dtype, device=device)
         wc[YH[KK], 0, :45] = riYH
@@ -443,7 +444,8 @@ def rotate(ni,nj,xij,rij,tore,da,db, qa,qb, dpa, dpb, dsa, dsb, dda, ddb, rho0a,
         wc[YY[KK]] = riYY.reshape((-1, 45, 45))
         wc[(XH & KK)[KK], :10, 0] = wXH[KK[XH]]  # XH and XX also contain the pairs with a d atom
         wc[(XX & KK)[KK], :10, :10] = w.reshape((-1, 10, 10))[KK[XX]]
-        wcRotated[KK] = Rotate2Center2Electron(wc, dRotationMatrix[KK])
+        wd = Rotate2Center2Electron(wc, dRotationMatrix[KK]).transpose(1, 2)
+        wcRotated = torch.cat((wsp[~KK].reshape(-1), wd.reshape(-1)))
 
         return wcRotated, e1bD, e2aD, None, None
     wc  = torch.zeros(rij.shape[0],10,10,dtype=dtype, device=device)

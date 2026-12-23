@@ -47,7 +47,9 @@ def test_two_center_integrals_match_mopac(device, case):
         charges=torch.tensor([0], device=device),
         mult=torch.tensor([2 if odd else 1], device=device),
     ).to(device)
-    w = hcore(molecule)[1][0].detach().cpu()
+    w = hcore(molecule)[1].detach().cpu()
+    # with d orbitals w is flat and holds the transposed 45x45 block of the one pair
+    w = w.view(-1, 45, 45)[0].T if molecule.has_d else w[0]
 
     # rows: the packed orbital pairs of the second atom, columns those of the first
     rows, columns = case["shape"]

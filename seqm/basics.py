@@ -18,6 +18,7 @@ from .seqm_functions.energy import (
     total_energy,
 )
 from .seqm_functions.excited_state_utils import _uniform_molecule_dimensions
+from .seqm_functions.fock import pair_ss_integral
 from .seqm_functions.nac import calc_nac
 from .seqm_functions.normal_modes import normal_modes
 from .seqm_functions.omx_utils import OMX_METHODS, build_beta_tensor, prepare_parameters
@@ -1071,7 +1072,7 @@ class Energy(torch.nn.Module):
             rho0b = 0.5 * ev / g[molecule.idxj]
             gam = ev / torch.sqrt(molecule.rij**2 + (rho0a + rho0b) ** 2)
         else:
-            gam = w[..., 0, 0]
+            gam = pair_ss_integral(w, molecule.Z, molecule.idxi, molecule.idxj, molecule.has_d)
 
         molecule._parnuc = parnuc
         molecule._gam = gam

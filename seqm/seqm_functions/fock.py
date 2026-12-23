@@ -301,8 +301,9 @@ def _d_contrib_one_center(F, P, W, blocks):
 # ——— Two-center terms (J & K), one kernel for every basis and spin treatment ———————
 #
 # w[pair, kl, mn] holds (kl|mn) over the packed lower triangle of each atom (10 entries for s,p; 45 with d). In the
-# s,p,d basis w is stored transposed relative to the s,p convention, so prepare_two_center transposes it and every pair
-# can then use the same kernel. What depends only on the geometry is arranged once per SCF solve and reused.
+# s,p,d basis w is one flat tensor: the 10x10 blocks of the pairs without a d atom, then the 45x45 blocks of the d
+# pairs, so no pair carries more than it needs. What depends only on the geometry is arranged once per SCF solve and
+# reused.
 
 _BASIS_TABLES = {
     DEFAULT_NBF: (TRIL_IDX_4, WEIGHT_10, K_ROW_4, K_COL_4),
@@ -337,10 +338,28 @@ def _exchange_matrix(g):
     return g.w[:, row, col]
 
 
+def _split_pairs(atom_has_d, idxi, idxj):
+    """Indices of the pairs without and with a d atom, in the order they are stored in the flat w."""
+    pair_d = atom_has_d[idxi] | atom_has_d[idxj]
+    return (~pair_d).nonzero().squeeze(1), pair_d.nonzero().squeeze(1)
+
+
+def pair_ss_integral(w, Z, idxi, idxj, has_d):
+    """(ss|ss) of every pair, shape (npairs,)."""
+    if not has_d:
+        return w[..., 0, 0]
+    sp, dp = _split_pairs(has_d_shell(Z), idxi, idxj)
+    n_sp = sp.numel() * 100
+    out = w.new_empty(idxi.shape[0])
+    out[sp] = w[:n_sp].view(-1, 10, 10)[:, 0, 0]
+    out[dp] = w[n_sp:].view(-1, 45, 45)[:, 0, 0]
+    return out
+
+
 def prepare_two_center(w, maskd, mask, idxi, idxj, Z, has_d, store_exchange=True):
     """
-    Arrange w for :func:`add_two_center`. In the s,p,d basis the pairs without a d atom only use the 10x10 corner of
-    w and are handled in the s,p basis; only pairs with a d atom use the 45x45 blocks.
+    Arrange w for :func:`add_two_center`. In the s,p,d basis the pairs without a d atom are handled in the s,p basis;
+    only pairs with a d atom use 45x45 blocks.
 
     ``store_exchange`` keeps the exchange gather, about 3x the size of w, for repeated Fock builds; pass False for one.
     """
@@ -351,12 +370,13 @@ def prepare_two_center(w, maskd, mask, idxi, idxj, Z, has_d, store_exchange=True
     else:
         atom_has_d = has_d_shell(Z)
         d_blocks = maskd[atom_has_d]
-        pair_d = atom_has_d[idxi] | atom_has_d[idxj]
-        sp, dp = (~pair_d).nonzero().squeeze(1), pair_d.nonzero().squeeze(1)
-        wt = w.transpose(1, 2)
+        sp, dp = _split_pairs(atom_has_d, idxi, idxj)
+        n_sp = (
+            sp.numel() * 100
+        )  # w is flat: the s,p blocks of the pairs without a d atom, then the d pairs' blocks
         groups = [
-            _PairGroup(DEFAULT_NBF, ai[sp], aj[sp], mask[sp], wt[sp, :10, :10].contiguous()),
-            _PairGroup(D_NBF, ai[dp], aj[dp], mask[dp], wt[dp].contiguous()),
+            _PairGroup(DEFAULT_NBF, ai[sp], aj[sp], mask[sp], w[:n_sp].view(-1, 10, 10)),
+            _PairGroup(D_NBF, ai[dp], aj[dp], mask[dp], w[n_sp:].view(-1, 45, 45)),
         ]
     groups = [g for g in groups if g.pair.numel() > 0]
     if store_exchange:

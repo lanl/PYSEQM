@@ -47,7 +47,7 @@ from ..seqm_functions.energy import (
     total_energy,
 )
 from ..seqm_functions.fermi_q import Fermi_Q
-from ..seqm_functions.fock import fock
+from ..seqm_functions.fock import fock, pair_ss_integral
 from ..seqm_functions.hcore import hcore
 from ..seqm_functions.pack import pack, unpack
 from .active_state import active_state_tensor
@@ -375,7 +375,7 @@ class EnergyXL(torch.nn.Module):
                 rho0b = 0.5 * ev / g[molecule.idxj]
                 gam = ev / torch.sqrt(molecule.rij**2 + (rho0a + rho0b) ** 2)
             else:
-                gam = w[..., 0, 0]
+                gam = pair_ss_integral(w, molecule.Z, molecule.idxi, molecule.idxj, molecule.has_d)
 
         EnucAB = pair_nuclear_energy(
             molecule.Z,
