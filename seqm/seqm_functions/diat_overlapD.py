@@ -33,8 +33,10 @@ from .two_elec_two_center_int import rotate_to_bond_frame
 
 _NMAX = 6  # largest principal quantum number supported
 _NPOLY = 2 * _NMAX + 2  # A_i, B_j are needed for i, j = 0 .. n_a + n_b + 1 <= 13
-_BETA_SERIES_MAX = 16.0  # |beta| below this: Taylor series for B_j, above: upward recursion
-_BETA_SERIES_TERMS = 100
+_BETA_SERIES_MAX = (
+    4.0  # |beta| below this: Taylor series for B_j (error ~1e-15), above: upward recursion (~1e-11)
+)
+_BETA_SERIES_TERMS = 32
 
 # (l_a, l_b, m) of the independent local-frame integrals
 _SPECS = tuple((la, lb, m) for la in range(3) for lb in range(3) for m in range(min(la, lb) + 1))
@@ -118,6 +120,18 @@ def _series_matrix():
     return np.where((j + k) % 2 == 0, 2.0 / (j + k + 1.0), 0.0)
 
 
+@lru_cache(maxsize=None)
+def _group_coefficients(dtype, device):
+    """{(spec, na, nb): C[:ni, :nj]} trimmed to the non-zero part; combinations that vanish are left out."""
+    table = _coefficient_table()
+    groups = {}
+    for k, na, nb in zip(*np.nonzero(np.abs(table).sum(axis=(3, 4)))):
+        c = table[k, na, nb]
+        ni, nj = np.nonzero(c)[0].max() + 1, np.nonzero(c)[1].max() + 1
+        groups[(int(k), int(na), int(nb))] = th.as_tensor(c[:ni, :nj], dtype=dtype, device=device)
+    return groups
+
+
 _SQRT_FACT = np.array([math.sqrt(math.factorial(2 * n)) for n in range(_NMAX + 1)])
 
 
@@ -139,25 +153,25 @@ def _b_integrals(beta):
     dtype, device = beta.dtype, beta.device
     small = beta.abs() < _BETA_SERIES_MAX
 
-    # Taylor series (all terms have one sign, so no cancellation)
-    bs = th.where(small, beta, th.zeros_like(beta))
-    k = th.arange(1, _BETA_SERIES_TERMS, dtype=dtype, device=device)
-    factors = th.cat([th.ones_like(bs).unsqueeze(-1), -bs.unsqueeze(-1) / k], dim=-1)
-    powers = th.cumprod(factors, dim=-1)
-    w = th.as_tensor(_series_matrix(), dtype=dtype, device=device)
-    b_series = powers @ w
+    # Taylor series: terms[k] = (-beta)^k / k!
+    k = th.arange(_BETA_SERIES_TERMS, dtype=dtype, device=device).clamp(min=1)
+    factors = -th.where(small, beta, th.zeros_like(beta)).unsqueeze(-1) / k
+    factors[..., 0] = 1.0
+    out = th.cumprod(factors, dim=-1) @ th.as_tensor(_series_matrix(), dtype=dtype, device=device)
+    del factors
 
     # upward recursion, stable for large |beta|
-    bl = th.where(small, th.full_like(beta, _BETA_SERIES_MAX), beta)
-    inv = bl.reciprocal()
-    ep, em = th.exp(bl), th.exp(-bl)
-    out = [(ep - em) * inv]
-    for j in range(1, _NPOLY):
-        sign = -1.0 if j % 2 else 1.0
-        out.append((sign * ep - em) * inv + j * inv * out[-1])
-    b_rec = th.stack(out, dim=-1)
-
-    return th.where(small.unsqueeze(-1), b_series, b_rec)
+    large = ~small
+    if large.any():
+        bl = beta[large]
+        inv = bl.reciprocal()
+        ep, em = th.exp(bl), th.exp(-bl)
+        rec = [(ep - em) * inv]
+        for j in range(1, _NPOLY):
+            sign = -1.0 if j % 2 else 1.0
+            rec.append((sign * ep - em) * inv + j * inv * rec[-1])
+        out = out.masked_scatter(large.unsqueeze(-1), th.stack(rec, dim=-1))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +253,7 @@ def diatom_overlap_matrixD(ni, nj, xij, rij, zeta_a, zeta_b, qn_int, qnD_int, qn
     aint = _a_integrals(alpha)  # (npairs, nsh, nsh, _NPOLY)
     bint = _b_integrals(beta)
 
-    table = th.as_tensor(_coefficient_table(), dtype=dtype, device=device)
+    groups = _group_coefficients(dtype, device)
     sqrt_fact = th.as_tensor(_SQRT_FACT, dtype=dtype, device=device)
     half_r = 0.5 * rij
 
@@ -248,8 +262,18 @@ def diatom_overlap_matrixD(ni, nj, xij, rij, zeta_a, zeta_b, qn_int, qnD_int, qn
         if max(la, lb) >= nsh:
             continue
         na, nb = shell_a[:, la], shell_b[:, lb]
-        coeff = table[k][na, nb]  # (npairs, _NPOLY, _NPOLY)
-        radial = th.einsum("pi,pij,pj->p", aint[:, la, lb], coeff, bint[:, la, lb])
+        # pairs with the same shells share one coefficient block: radial = sum_ij A_i C_ij B_j as a matmul
+        key, order = th.sort(na * (_NMAX + 1) + nb)
+        keys, counts = th.unique_consecutive(key, return_counts=True)
+        radial = th.zeros(npairs, dtype=dtype, device=device)
+        start = 0
+        for kab, count in zip(keys.tolist(), counts.tolist()):
+            idx = order[start : start + count]
+            start += count
+            coeff = groups.get((k, *divmod(kab, _NMAX + 1)))
+            if coeff is not None:
+                a, b = aint[idx, la, lb, : coeff.shape[0]], bint[idx, la, lb, : coeff.shape[1]]
+                radial[idx] = ((a @ coeff) * b).sum(-1)
         norm_a = (2.0 * za[:, la]) ** (na.to(dtype) + 0.5) / sqrt_fact[na]
         norm_b = (2.0 * zb[:, lb]) ** (nb.to(dtype) + 0.5) / sqrt_fact[nb]
         value = norm_a * norm_b * half_r ** (na + nb + 1).to(dtype) * radial
