@@ -10,7 +10,7 @@ from .fock import EMAT_SCALE_4, UPPER_IDX0_4, UPPER_IDX1_4, WEIGHT_10, K_ind_4, 
 from .om1_overlap import diatom_overlap_matrix_OM1, diatom_resonance_matrix_OM1
 from .om1_pair_backend import omx_rotate_local_terms
 from .om2_hcore import build_omx_ortho_cache, build_omx_radial_context, omx_cor_difference
-from .omx_utils import blocks_to_dense, dense_to_blocks
+from .omx_utils import OMX_METHODS, blocks_to_dense, dense_to_blocks, get_orbital_zetas
 from .two_elec_two_center_int import (
     _pair_rotation_matrix,
     block_matvec,
@@ -23,6 +23,7 @@ from .two_elec_two_center_int import (
     two_elec_two_center_local_sp,
 )
 
+ANALYTIC_METHODS = {"PM3", "AM1", "RM1", "MNDO", "PM6", "PM6_SP"}
 delta = 5e-6  # delta for finite difference calcs
 repeat_tensor = lambda x: torch.cat([x, x])  # used by sedacs.hamiltonian
 
@@ -42,85 +43,72 @@ def _rotate_sp_derivatives(rotXH, rot, rot_derXH, rot_der, riXH, ri, riXH_x, ri_
     return wXH_x, w_x
 
 
-# @profile
-def scf_analytic_grad(
-    P0,
-    molecule,
-    const,
-    method,
-    mask,
-    maskd,
-    molsize,
-    idxi,
-    idxj,
-    ni,
-    nj,
-    xij,
-    rij,
-    gam,
-    parnuc,
-    Z,
-    gss,
-    gpp,
-    gp2,
-    hsp,
-    beta,
-    zetas,
-    zetap,
-    riXH,
-    ri,
-):
+def pair_derivatives(mol, riXH=None, ri=None, density=None, return_ortho_cache=False):
     """
-    Calculate the gradient of the ground state SCF energy
-    in the units of ev/Angstrom
-    The code follows the derivation outlined in
-    Dewar, Michael JS, and Yukio Yamaguchi. "Analytical first derivatives of the energy in MNDO." Computers & Chemistry 2.1 (1978): 25-29.
-    https://doi.org/10.1016/0097-8485(78)80005-9
+    Pair derivatives with respect to the position of atom i: overlap_x, w_x, e1b_x, e2a_x, and for OMx methods
+    also fko_x, the orthogonalization gradient and its cache. Two-electron integrals are differentiated analytically
+    when the local integrals riXH and ri are given, and by finite differences otherwise (always for OMx).
     """
-    if molecule.has_d or method not in {"PM3", "AM1", "RM1", "MNDO", "PM6", "PM6_SP"}:
+    Xij = mol.xij * mol.rij.unsqueeze(1) * a0
+    dtype, device, npairs = Xij.dtype, Xij.device, Xij.shape[0]
+    overlap_x = torch.zeros((npairs, 3, 4, 4), dtype=dtype, device=device)
+    w_x = torch.zeros(npairs, 3, 10, 10, dtype=dtype, device=device)
+    if mol.method in OMX_METHODS:
+        e1b_x, e2a_x, fko_x, ortho_grad, ortho_cache = omx_fd(
+            mol,
+            overlap_x,
+            w_x,
+            Xij,
+            mol.ni,
+            mol.nj,
+            mol.idxi,
+            mol.idxj,
+            mol.method,
+            density,
+            return_ortho_cache,
+        )
+        return overlap_x, w_x, e1b_x, e2a_x, fko_x, ortho_grad, ortho_cache
+
+    zetas, zetap = get_orbital_zetas(mol.parameters, mol.method)
+    zeta = torch.cat((zetas.unsqueeze(1), zetap.unsqueeze(1)), dim=1)
+    overlap_der_finiteDiff(
+        overlap_x,
+        mol.idxi,
+        mol.idxj,
+        mol.rij,
+        Xij,
+        mol.parameters["beta"],
+        mol.ni,
+        mol.nj,
+        zeta,
+        mol.const.qn_int,
+    )
+    if riXH is not None and ri is not None:
+        e1b_x, e2a_x = w_der(mol, w_x, Xij, riXH, ri)
+    else:
+        e1b_x, e2a_x = w_derivative_numerical(mol, Xij, w_x)
+    return overlap_x, w_x, e1b_x, e2a_x, None, None, None
+
+
+def scf_grad(P0, molecule, gam, parnuc, riXH=None, ri=None):
+    """
+    Gradient of the ground state SCF energy in eV/Angstrom. Without riXH and ri (and for OMx) the derivatives of the
+    two-electron integrals are taken by finite differences.
+    Dewar and Yamaguchi, Computers & Chemistry 2, 25 (1978), https://doi.org/10.1016/0097-8485(78)80005-9
+    """
+    if riXH is not None and (molecule.has_d or molecule.method not in ANALYTIC_METHODS):
         raise Exception(
             "Analytical gradients implented only for MNDO, AM1, RM1, PM3 and PM6 without d orbitals"
         )
-
-    # torch.set_printoptions(precision=6)
-    # torch.set_printoptions(linewidth=110)
-
-    # Xij (= Xj-Xi) is the vector from j to i in Angstroms
-    # xij (= xj-xi) is the *unit* vector from j to i
-    Xij = xij * rij.unsqueeze(1) * a0
-    dtype = Xij.dtype
-    device = Xij.device
-    npairs = Xij.shape[0]
-    qn_int = const.qn_int  # Principal quantum number of the valence shell
-
-    # I will use this tensor to store the gradient of the overlap matrix elements, and then that of the exchange integrals
-    overlap_KAB_x = torch.zeros((npairs, 3, 4, 4), dtype=dtype, device=device)
-
-    # overlap_der(overlap_KAB_x,zetas,zetap,qn_int,ni,nj,rij,beta,idxi,idxj,Xij)
-    # We will use finite-differnce for the overlap derivative because analytical expression for derivatives of
-    # the overlap of slater orbitals is v complicated
-    zeta = torch.cat((zetas.unsqueeze(1), zetap.unsqueeze(1)), dim=1)
-    overlap_der_finiteDiff(overlap_KAB_x, idxi, idxj, rij, Xij, beta, ni, nj, zeta, qn_int)
-
-    # Core-core repulsion derivatives
-    # First, derivative of g_AB
-    tore = const.tore  # Charges
-
-    # Two-center repulsion integral derivatives
-    # Core-valence integral derivatives e1b_x and e2a_x also calculated as byproducts
-    w_x = torch.zeros(rij.shape[0], 3, 10, 10, dtype=dtype, device=device)
-    e1b_x, e2a_x = w_der(
-        const, Z, tore, ni, nj, w_x, rij, xij, Xij, idxi, idxj, gss, gpp, gp2, hsp, zetas, zetap, riXH, ri
+    overlap_x, w_x, e1b_x, e2a_x, fko_x, ortho_grad, _ = pair_derivatives(molecule, riXH, ri, P0)
+    pair_grad = core_core_der(molecule, gam, w_x, molecule.method, parnuc, fko_x) + dispersion_pair_grad(
+        molecule
     )
-
-    # Derivative of pair-nuclear Energy or E_core-core
-    # pair_grad = torch.zeros((npairs,3),dtype=dtype, device=device)
-    # pair_grad = core_core_der(alpha, rij, Xij, ZAZB, ni, nj, idxi, idxj, gam, w_x, method, parameters=parnuc)
-    pair_grad = core_core_der(molecule, gam, w_x, method, parnuc)
-    pair_grad += dispersion_pair_grad(molecule)
-    return contract_ao_derivatives_with_density(
-        P0, molecule, molsize, overlap_KAB_x, e1b_x, e2a_x, w_x, pair_grad, mask, maskd, idxi, idxj
-    )
+    grad = contract_ao_derivatives_with_density(
+        P0, molecule, molecule.molsize, overlap_x, e1b_x, e2a_x, w_x, pair_grad,
+        molecule.mask, molecule.maskd, molecule.idxi, molecule.idxj,
+    )  # fmt: skip
+    return grad if ortho_grad is None else grad + ortho_grad
 
 
 def contract_ao_derivatives_with_density(
@@ -244,95 +232,6 @@ def contract_ao_derivatives_with_density(
     return grad
 
 
-# @profile
-def scf_grad(
-    P0,
-    molecule,
-    const,
-    method,
-    mask,
-    maskd,
-    molsize,
-    idxi,
-    idxj,
-    ni,
-    nj,
-    xij,
-    rij,
-    parnuc,
-    Z,
-    beta,
-    gam,
-    zetas,
-    zetap,
-):
-    """
-    Calculate the gradient of the ground state SCF energy
-    in the units of ev/Angstrom
-    The gradient is calculated in a pseudo-numerical fashion. The derivatives of the overlap, the core-core repulsions and the two-electron integrals in
-    the atomic orbital basis are calculated using finite-differnce.
-    """
-    # torch.set_printoptions(precision=6)
-    # torch.set_printoptions(linewidth=110)
-
-    # Xij (= Xj-Xi) is the vector from j to i in Angstroms
-    # xij (= xj-xi) is the *unit* vector from j to i
-    Xij = xij * rij.unsqueeze(1) * a0
-    dtype = Xij.dtype
-    device = Xij.device
-    npairs = Xij.shape[0]
-    qn_int = const.qn_int  # Principal quantum number of the valence shell
-
-    # I will use this tensor to store the gradient of the overlap matrix, and then that of the exchange integrals
-    overlap_KAB_x = torch.zeros((npairs, 3, 4, 4), dtype=dtype, device=device)
-    w_x_new = torch.zeros(rij.shape[0], 3, 10, 10, device=device, dtype=dtype)
-
-    if method in {"OM1", "OM2", "OM3"}:
-        e1b_x_new, e2a_x_new, fko_x, omx_orthogonalization_grad, _ = omx_fd(
-            molecule, overlap_KAB_x, w_x_new, Xij, ni, nj, idxi, idxj, method, P0
-        )
-
-        tore = const.tore  # Charges
-        ZAZB = tore[ni] * tore[nj]
-        fko = gam
-        pair_grad = (
-            ZAZB.unsqueeze(1)
-            * ev
-            * (fko_x / rij.unsqueeze(1) + fko.unsqueeze(1) * Xij / (a0 * a0 * torch.pow(rij, 3)).unsqueeze(1))
-        )
-
-    else:
-        # overlap_der(overlap_KAB_x,zetas,zetap,qn_int,ni,nj,rij,beta,idxi,idxj,Xij)
-        # We will use finite-differnce for the overlap derivative because analytical expression for derivatives of
-        # the overlap of slater orbitals is v complicated
-        zeta = torch.cat((zetas.unsqueeze(1), zetap.unsqueeze(1)), dim=1)
-        overlap_der_finiteDiff(overlap_KAB_x, idxi, idxj, rij, Xij, beta, ni, nj, zeta, qn_int)
-
-        e1b_x_new, e2a_x_new = w_derivative_numerical(molecule, Xij, w_x_new)
-        pair_grad = core_core_der(molecule, gam, w_x_new, method, parnuc)
-
-    pair_grad += dispersion_pair_grad(molecule)
-    grad = contract_ao_derivatives_with_density(
-        P0,
-        molecule,
-        molsize,
-        overlap_KAB_x,
-        e1b_x_new,
-        e2a_x_new,
-        w_x_new,
-        pair_grad,
-        mask,
-        maskd,
-        idxi,
-        idxj,
-    )
-
-    if method in {"OM2", "OM3"}:
-        grad += omx_orthogonalization_grad
-
-    return grad
-
-
 def _density_to_ortho_blocks(P0, molecule, unrestricted=False):
     molsize = molecule.molsize
     if unrestricted:
@@ -421,11 +320,20 @@ def w_derivative_numerical(mol, Xij, w_x_new):
     return derivatives["e1b"], derivatives["e2a"]
 
 
-def core_core_der(mol, gam, w_x, method, parameters):
+def core_core_der(mol, gam, w_x, method, parameters, fko_x=None):
     """
     Core-core repulsion derivative with respect to the position of atom i. The energy depends on the pair distance
-    and on gam = (ss|ss), whose derivative is ``w_x[:, :, 0, 0]``.
+    and on gam = (ss|ss), whose derivative is ``w_x[:, :, 0, 0]``. For OMx, gam is the Klopman-Ohno term
+    and fko_x its finite-difference derivative.
     """
+    if fko_x is not None:
+        Xij = mol.xij * mol.rij.unsqueeze(1) * a0
+        ZAZB = mol.const.tore[mol.ni] * mol.const.tore[mol.nj]
+        return (
+            ZAZB.unsqueeze(1)
+            * ev
+            * (fko_x / mol.rij.unsqueeze(1) + gam.unsqueeze(1) * Xij / (a0 * a0 * mol.rij**3).unsqueeze(1))
+        )
     rho0xi = rho0xj = None
     if method in {"PM6", "PM6_SP", "PM6_SP_STAR"}:
         rho_core = mol.parameters["rho_core"]
@@ -460,17 +368,29 @@ def core_core_der(mol, gam, w_x, method, parameters):
     return pair_grad
 
 
-def w_der(const, Z, tore, ni, nj, w_x, rij, xij, Xij, idxi, idxj, gss, gpp, gp2, hsp, zetas, zetap, riXH, ri):
+def w_der(mol, w_x, Xij, riXH, ri):
     # Two-center repulsion integral derivatives
+    p, ni, nj, idxi, idxj, rij, tore = (
+        mol.parameters,
+        mol.ni,
+        mol.nj,
+        mol.idxi,
+        mol.idxj,
+        mol.rij,
+        mol.const.tore,
+    )
     HH = (ni == 1) & (nj == 1)
     XX = (ni > 1) & (nj > 1)
-    dd, qq, rho_0, rho_1, rho_2 = sp_additive_terms(const, Z, zetas, zetap, gss, gpp, gp2, hsp)
+    zetas, zetap = get_orbital_zetas(p, mol.method)
+    dd, qq, rho_0, rho_1, rho_2 = sp_additive_terms(
+        mol.const, mol.Z, zetas, zetap, p["g_ss"], p["g_pp"], p["g_p2"], p["h_sp"]
+    )
 
     der_TETCILF(
         w_x,
         ni,
         nj,
-        xij,
+        mol.xij,
         Xij,
         rij,
         dd[idxi],

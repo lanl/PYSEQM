@@ -6,7 +6,7 @@ import torch
 
 from .dynamics.active_state import active_state_tensor
 from .dynamics.nac_utils import resolve_nac_config
-from .seqm_functions.anal_grad import scf_analytic_grad, scf_grad
+from .seqm_functions.anal_grad import scf_grad
 from .seqm_functions.constants import ev, has_d_shell
 from .seqm_functions.dipole import calc_ground_dipole
 from .seqm_functions.dispersion import dispersion_energy, dispersion_kind
@@ -20,7 +20,7 @@ from .seqm_functions.energy import (
 from .seqm_functions.excited_state_utils import _uniform_molecule_dimensions
 from .seqm_functions.nac import calc_nac
 from .seqm_functions.normal_modes import normal_modes
-from .seqm_functions.omx_utils import OMX_METHODS, build_beta_tensor, get_orbital_zetas, prepare_parameters
+from .seqm_functions.omx_utils import OMX_METHODS, build_beta_tensor, prepare_parameters
 from .seqm_functions.parameters import PWCCT, params
 from .seqm_functions.rcis_batch import calc_cis_energy, rcis_batch
 from .seqm_functions.rcis_grad_batch import rcis_grad_batch
@@ -1104,64 +1104,14 @@ class Energy(torch.nn.Module):
         if do_analytical_gradient[0] and (do_all_forces or ground_mask.any()):
             # None of the tensors will need gradients with backpropogation (unless I wnat to do second derivatives), so
             # we can save on memory since the compuational graph doesn't have to be stored.
-            beta = molecule.parameters["beta"]
-            zetas, zetap = get_orbital_zetas(molecule.parameters, molecule.method)
             if molecule.const.do_timing:
                 t0 = time.time()
             with torch.no_grad():
-                use_fd_grad = molecule.method in {"OM1", "OM2", "OM3"} or (
+                numerical = molecule.method in {"OM1", "OM2", "OM3"} or (
                     len(do_analytical_gradient) > 1 and do_analytical_gradient[1].lower() == "numerical"
                 )
-                if use_fd_grad:
-                    grad_ground = scf_grad(
-                        P0=P,
-                        molecule=molecule,
-                        const=molecule.const,
-                        method=self.method,
-                        molsize=molecule.molsize,
-                        maskd=molecule.maskd,
-                        mask=molecule.mask,
-                        idxi=molecule.idxi,
-                        idxj=molecule.idxj,
-                        ni=molecule.ni,
-                        nj=molecule.nj,
-                        xij=molecule.xij,
-                        gam=gam,
-                        rij=molecule.rij,
-                        Z=molecule.Z,
-                        parnuc=parnuc,
-                        zetas=zetas,
-                        zetap=zetap,
-                        beta=beta,
-                    )
-                else:
-                    grad_ground = scf_analytic_grad(
-                        P0=P,
-                        molecule=molecule,
-                        const=molecule.const,
-                        method=self.method,
-                        molsize=molecule.molsize,
-                        maskd=molecule.maskd,
-                        mask=molecule.mask,
-                        idxi=molecule.idxi,
-                        idxj=molecule.idxj,
-                        ni=molecule.ni,
-                        nj=molecule.nj,
-                        xij=molecule.xij,
-                        rij=molecule.rij,
-                        Z=molecule.Z,
-                        gam=gam,
-                        parnuc=parnuc,
-                        zetas=zetas,
-                        zetap=zetap,
-                        gss=molecule.parameters["g_ss"],
-                        gpp=molecule.parameters["g_pp"],
-                        gp2=molecule.parameters["g_p2"],
-                        hsp=molecule.parameters["h_sp"],
-                        beta=beta,
-                        ri=ri,
-                        riXH=riXH,
-                    )
+                local_integrals = (None, None) if numerical else (riXH, ri)
+                grad_ground = scf_grad(P, molecule, gam, parnuc, *local_integrals)
             molecule.analytical_gradient = grad_ground
 
             if molecule.const.do_timing:

@@ -1,12 +1,11 @@
 import torch
 
-from .anal_grad import core_core_der, overlap_der_finiteDiff, w_der
+from .anal_grad import core_core_der, pair_derivatives
 from .cg_solver import conjugate_gradient_batch
 from .constants import a0
 from .dispersion import dispersion_pair_grad
 from .excited_state_utils import get_occ_virt
 from .fock import EMAT_SCALE_4, UPPER_IDX0_4, UPPER_IDX1_4, WEIGHT_10, K_ind_4, _cached_index, _cached_tensor
-from .omx_utils import get_orbital_zetas
 from .rcis_batch import make_A_times_zvector_batched, makeA_pi_batched, unpackone_batch
 from .rcis_grad_batch import make_cis_state_dipole
 
@@ -130,49 +129,11 @@ def xlesmd_rcis_grad_batch(
     ###############################
     # Calculate the gradient of CIS energies
 
-    npairs = mol.rij.shape[0]
     dtype = B0.dtype
     device = B0.device
     nmol = mol.nmol
-    overlap_x = torch.zeros((npairs, 3, 4, 4), dtype=dtype, device=device)
-    zetas, zetap = get_orbital_zetas(mol.parameters, mol.method)
-    zeta = torch.cat((zetas.unsqueeze(1), zetap.unsqueeze(1)), dim=1)
     Xij = mol.xij * mol.rij.unsqueeze(1) * a0
-    overlap_der_finiteDiff(
-        overlap_x,
-        mol.idxi,
-        mol.idxj,
-        mol.rij,
-        Xij,
-        mol.parameters["beta"],
-        mol.ni,
-        mol.nj,
-        zeta,
-        mol.const.qn_int,
-    )
-
-    w_x = torch.zeros(mol.rij.shape[0], 3, 10, 10, dtype=dtype, device=device)
-    e1b_x, e2a_x = w_der(
-        mol.const,
-        mol.Z,
-        mol.const.tore,
-        mol.ni,
-        mol.nj,
-        w_x,
-        mol.rij,
-        mol.xij,
-        Xij,
-        mol.idxi,
-        mol.idxj,
-        mol.parameters["g_ss"],
-        mol.parameters["g_pp"],
-        mol.parameters["g_p2"],
-        mol.parameters["h_sp"],
-        zetas,
-        zetap,
-        riXH,
-        ri,
-    )
+    overlap_x, w_x, e1b_x, e2a_x, *_ = pair_derivatives(mol, riXH, ri)
 
     B = B0.reshape(nmol, molsize, 4, molsize, 4).transpose(2, 3).reshape(nmol * molsize * molsize, 4, 4)
     P = P0.reshape(nmol, molsize, 4, molsize, 4).transpose(2, 3).reshape(nmol * molsize * molsize, 4, 4)

@@ -1,12 +1,6 @@
 import torch
 
-from seqm.seqm_functions.anal_grad import (
-    core_core_der,
-    omx_fd,
-    overlap_der_finiteDiff,
-    w_der,
-    w_derivative_numerical,
-)
+from seqm.seqm_functions.anal_grad import core_core_der, pair_derivatives
 from seqm.seqm_functions.fock import (
     EMAT_SCALE_4,
     UPPER_IDX0_4,
@@ -18,9 +12,8 @@ from seqm.seqm_functions.fock import (
 )
 from seqm.seqm_functions.rcis_batch import _uniform_molecule_dimensions, make_cis_densities, unpackone_batch
 
-from .constants import a0, ev
+from .constants import a0
 from .dispersion import dispersion_pair_grad
-from .omx_utils import get_orbital_zetas
 
 
 def rcis_grad_batch(
@@ -74,78 +67,15 @@ def rcis_grad_batch(
     ###############################
     # Calculate the gradient of CIS energies
 
-    npairs = mol.rij.shape[0]
     dtype = B0.dtype
     device = B0.device
     nmol = mol.nmol
-    omx_orthogonalization_grad = None
-
-    if method in {"OM1", "OM2", "OM3"}:
-        overlap_x = torch.zeros((npairs, 3, 4, 4), dtype=dtype, device=device)
-        Xij = mol.xij * mol.rij.unsqueeze(1) * a0
-        w_x = torch.zeros(mol.rij.shape[0], 3, 10, 10, dtype=dtype, device=device)
-        ortho_density = B0 if not include_ground_state else B0 + P0
-        e1b_x, e2a_x, fko_x, omx_orthogonalization_grad, _ = omx_fd(
-            mol, overlap_x, w_x, Xij, mol.ni, mol.nj, mol.idxi, mol.idxj, method, ortho_density
-        )
-
-        tore = mol.const.tore
-        ZAZB = tore[mol.ni] * tore[mol.nj]
-        pair_grad = torch.zeros_like(Xij)
-        if include_ground_state:
-            pair_grad = (
-                ZAZB.unsqueeze(1)
-                * ev
-                * (
-                    fko_x / mol.rij.unsqueeze(1)
-                    + gam.unsqueeze(1) * Xij / (a0 * a0 * torch.pow(mol.rij, 3)).unsqueeze(1)
-                )
-            )
-    else:
-        overlap_x = torch.zeros((npairs, 3, 4, 4), dtype=dtype, device=device)
-        Xij = mol.xij * mol.rij.unsqueeze(1) * a0
-        w_x = torch.zeros(npairs, 3, 10, 10, dtype=dtype, device=device)
-        zetas, zetap = get_orbital_zetas(mol.parameters, mol.method)
-        zeta = torch.cat((zetas.unsqueeze(1), zetap.unsqueeze(1)), dim=1)
-        overlap_der_finiteDiff(
-            overlap_x,
-            mol.idxi,
-            mol.idxj,
-            mol.rij,
-            Xij,
-            mol.parameters["beta"],
-            mol.ni,
-            mol.nj,
-            zeta,
-            mol.const.qn_int,
-        )
-        if riXH is not None and ri is not None:
-            e1b_x, e2a_x = w_der(
-                mol.const,
-                mol.Z,
-                mol.const.tore,
-                mol.ni,
-                mol.nj,
-                w_x,
-                mol.rij,
-                mol.xij,
-                Xij,
-                mol.idxi,
-                mol.idxj,
-                mol.parameters["g_ss"],
-                mol.parameters["g_pp"],
-                mol.parameters["g_p2"],
-                mol.parameters["h_sp"],
-                zetas,
-                zetap,
-                riXH,
-                ri,
-            )
-        else:
-            e1b_x, e2a_x = w_derivative_numerical(mol, Xij, w_x)
-
-        if include_ground_state:
-            pair_grad = core_core_der(mol, gam, w_x, method, parnuc)
+    overlap_x, w_x, e1b_x, e2a_x, fko_x, omx_orthogonalization_grad, _ = pair_derivatives(
+        mol, riXH, ri, B0 + P0 if include_ground_state else B0
+    )
+    Xij = mol.xij * mol.rij.unsqueeze(1) * a0
+    if include_ground_state:
+        pair_grad = core_core_der(mol, gam, w_x, method, parnuc, fko_x)
     if not include_ground_state:
         pair_grad = torch.zeros_like(Xij)
     else:

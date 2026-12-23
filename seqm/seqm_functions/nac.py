@@ -2,12 +2,9 @@ import torch
 
 from seqm.seqm_functions.anal_grad import (
     _omx_pair_derivatives,
-    omx_fd,
     omx_threebody_ortho_grad,
-    overlap_der_finiteDiff,
     overlap_der_raw,
-    w_der,
-    w_derivative_numerical,
+    pair_derivatives,
 )
 from seqm.seqm_functions.cg_solver import conjugate_gradient_batch
 from seqm.seqm_functions.fock import (
@@ -48,57 +45,7 @@ def _state_pair_tensors(state_pairs, device):
 
 
 def _build_nac_derivative_operators(mol, P0, ri, riXH, dtype, device, return_w_x=False):
-    npairs = mol.rij.shape[0]
-    ortho_cache = None
-    if mol.method in OMX_METHODS:
-        overlap_x = torch.zeros((npairs, 3, 4, 4), dtype=dtype, device=device)
-        Xij = mol.xij * mol.rij.unsqueeze(1) * a0
-        w_x = torch.zeros(npairs, 3, 10, 10, dtype=dtype, device=device)
-        e1b_x, e2a_x, _, _, ortho_cache = omx_fd(
-            mol, overlap_x, w_x, Xij, mol.ni, mol.nj, mol.idxi, mol.idxj, mol.method, return_ortho_cache=True
-        )
-    else:
-        overlap_x = torch.zeros((npairs, 3, 4, 4), dtype=dtype, device=device)
-        Xij = mol.xij * mol.rij.unsqueeze(1) * a0
-        w_x = torch.zeros(npairs, 3, 10, 10, dtype=dtype, device=device)
-        zetas, zetap = get_orbital_zetas(mol.parameters, mol.method)
-        zeta = torch.cat((zetas.unsqueeze(1), zetap.unsqueeze(1)), dim=1)
-        overlap_der_finiteDiff(
-            overlap_x,
-            mol.idxi,
-            mol.idxj,
-            mol.rij,
-            Xij,
-            mol.parameters["beta"],
-            mol.ni,
-            mol.nj,
-            zeta,
-            mol.const.qn_int,
-        )
-        if riXH is not None and ri is not None:
-            e1b_x, e2a_x = w_der(
-                mol.const,
-                mol.Z,
-                mol.const.tore,
-                mol.ni,
-                mol.nj,
-                w_x,
-                mol.rij,
-                mol.xij,
-                Xij,
-                mol.idxi,
-                mol.idxj,
-                mol.parameters["g_ss"],
-                mol.parameters["g_pp"],
-                mol.parameters["g_p2"],
-                mol.parameters["h_sp"],
-                zetas,
-                zetap,
-                riXH,
-                ri,
-            )
-        else:
-            e1b_x, e2a_x = w_derivative_numerical(mol, Xij, w_x)
+    overlap_x, w_x, e1b_x, e2a_x, _, _, ortho_cache = pair_derivatives(mol, riXH, ri, return_ortho_cache=True)
 
     # The following logic to form the coulomb and exchange integrals by contracting the two-electron integrals
     # with the density matrix has been cribbed from fock.py.
